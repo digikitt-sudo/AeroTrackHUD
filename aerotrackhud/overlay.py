@@ -1,0 +1,746 @@
+"""Burn the SAME HUD the browser shows into highlight clips — deterministic, no model involved.
+
+Two surfaces, ONE design (the web mirror lives in web/src/App.jsx and must agree exactly):
+
+  * top CARD BAND (full frame width): GPS group AGL(ft) / MSL(ft) / GS(kt) / VS(fpm), then MOTION group
+    BANK / PITCH / G — every cell blanks to "—" when its channel is missing or the log went stale (>5 s
+    without a fix). The stitched T+ clock is NOT a cell: it sits right-aligned at the band's top-right.
+    The web cards render as SVG with the same viewBox so they occupy the same fraction of the frame.
+
+  * lower-right PANEL (exactly the frame's bottom-right QUADRANT): an oblique view from BEHIND the
+    aircraft — chase camera pitched ~25° below horizontal once airborne, ROTATING with course. Ground
+    distance ahead is foreshortened toward the horizon (not a flat map anymore), cross-track runs
+    sideways at full scale, and ABSOLUTE AGL lifts a point vertically at _AS px/m — exaggerated over
+    the ground scale so the airborne path floats clearly ABOVE its ground shadow instead of collapsing
+    onto it when flying level. The airplane glyph is a LOW-POLY 3D MODEL riding at the marker's own lifted
+    point: a real light-aircraft scan mesh (quadric-decimated to 260 triangles) lives in BODY coordinates,
+    rotated by the instant's
+    roll/pitch (measured when the log's IMU was calibrated; on uncalibrated logs derived from the track —
+    turn rate × speed / flight-path angle — feeding ONLY the glyph, never a card cell); faces pointing away
+    from the camera are culled and each visible one is shaded by how much it points UP (top bright orange,
+    belly dark) and drawn far-to-near — so it banks into turns, noses over climbs, and you can always tell
+    which side is down.
+    The flown path draws in ORANGE (thick) floating at its true height; dotted DROP LINES — one per
+    _DROP_EVERY_FT feet of flown path, evenly spaced by DISTANCE and anchored where drawn — fall from it
+    to the flat WHITE GROUND TRACK below, ending in a ringed circle at the point directly under the
+    marker — that vertical is the altitude made visible. The not-yet-flown path is gray dashed (thin).
+    EVERY dash on those two lines is a mark glued to an absolute flown-distance position too: it appears
+    when the aircraft passes it and never crawls as fixes age out of the window.
+    How far each reaches is pilot-adjustable per run (config tail_s / head_s; defaults 180 s back,
+    60 s ahead). Real runways are thick white strokes with their SMALL designators at each threshold
+    and the airport IDENT labelled just OUTSIDE the cluster's screen-right edge — never on
+    top of a runway when the view rotates; a red/white compass rose sits at the panel's bottom-right
+    corner (= the VIDEO frame's bottom-right corner, since the panel IS that quadrant) and keeps TRUE
+    orientation honest (the red tip IS north — no letter). No grid.
+
+RESOLUTION: everything is designed in a 1920x1080 DESIGN space, but the canvases are RASTERIZED at
+the footage's REAL resolution (probed with ffprobe): _world/_scene_at stay design-space and every draw call
+multiplies coordinates, stroke widths, dashes, glyph and fonts by k = W/1920 — then that raster is drawn
+at k*_SS and Lanczos-downsampled to native px, so edges are anti-aliased (PIL cannot AA on its own) and
+the footage itself is NEVER upscaled or downscaled. The web mirrors this with viewBox-scaled SVGs sized
+as percentages of the video element, so live HUD and burned footage cover the identical fraction of the
+frame at any resolution.
+
+SMOOTHING: the stored track stays RAW (~1 Hz fixes). GEOMETRY interpolates at render time, exactly alike
+on both surfaces (_world/_fix_at/_scene_at mirror App.jsx): position + height lerp linearly between the
+surrounding fixes (bearing on the shortest arc), HOLD when a gap exceeds _STALE_S or no next fix exists,
+blank before coverage or past _STALE_S stale. TEXT cells never interpolate: each shows its last raw
+measurement held until the next fix replaces it (blank when stale), and the stitched clock ticks whole
+seconds — a number jittering between samples is fabricated precision, not smoothing.
+
+Burning streams RGBA canvases through rawvideo pipes into ffmpeg (ffv1 lossless intermediates at HUD
+fps); each highlight window is composited in one pass per source segment it overlaps and multi-segment
+windows are concatenated so file time == stitched global timeline time.
+"""
+
+import bisect
+import json
+import math
+import os
+import shutil
+import subprocess
+import tempfile
+
+from .config import load_run_config
+from .field import load_field
+from .gps import load_gps
+from .jsonio import write_json
+
+_HUD_FPS = 10.0     # canvas stream fps — geometry interpolates continuously so every frame genuinely
+                    # differs; 10 Hz matches what the live HUD renders (once per animation frame). Burns
+                    # cost more per second of footage — accepted: smoothness first, burn time is fine.
+_SS = 3             # SUPER-SAMPLE factor for burned canvases: PIL raster drawing has no anti-aliasing,
+                    # so every stroke/glyph edge would stair-step (the live SVG gets AA from the browser
+                    # for free). Canvases draw at k*_SS then Lanczos down to native px.
+_STALE_S = 5.0      # longer than this without a fresh fix -> blank the cards (no stale values)
+_TAIL_S = 180.0     # DEFAULT seconds of flown track kept behind the marker — per-run override lives
+_HEAD_S = 60.0      # in config.json (tail_s/head_s); these are only the fallback both surfaces start on
+_DROP_EVERY_FT = 1000.0  # dotted drop line every N FEET of flown path — equal DISTANCE spacing anchored to
+                         # fixed world points: a drop appears when the aircraft passes it and never moves
+                         # again (a time-based rule re-anchored dots to newer fixes, so they crawled)
+_TAIL_W, _HEAD_W = 3, 2  # flown track is thicker than the future path
+
+# Shared HUD geometry in DESIGN space (a 1920x1080 frame; scaled to real resolution at burn time).
+# MUST match the web mirror in App.jsx exactly. Zoomed so a field's two parallel runways (~90 m apart)
+# separate enough for their designators to sit side by side.
+_CARD_W, _CARD_H = 1920, 110  # FULL-WIDTH top-band canvas: data cells start at the left margin, and the
+                              # stitched T+ clock is its own element right-aligned at the band's right end
+_CELL_W = 165                 # design px per data cell (7 cells) — MUST match the web mirror
+_MARGIN = 42                  # text inset from frame edges (both mirrors agree)
+_PW, _PH = 960, 540           # panel fills EXACTLY the bottom-right quarter of the frame (both mirrors agree)
+_CX, _CY = _PW / 2, _PH / 2   # ground point under the aircraft = panel origin; forward is always UP on screen
+# The view DYNAMICALLY tilts and zooms with altitude (same ramp on both mirrors): ON THE SURFACE it is
+# a plain top-down map at close zoom; by ~200 ft AGL it fully reads as the third-person CHASE camera —
+# floating BEHIND and SLIGHTLY ABOVE the aircraft (~25° below horizontal, game-style), zoomed out so the
+# whole airport stays visible during pattern work. The foreshortening factor is sin(camera depression):
+# 1.0 = straight top-down (90°), the airborne value = sin(25°) ≈ 0.42 — ground ahead bunches hard toward
+# the horizon while altitude lifts vertically, which is what makes the chase view read from behind.
+_TILT_AIR = math.sin(math.radians(25.0))
+_RAMP_M = 60.0              # AGL meters over which tilt + zoom interpolate (linear in height)
+_S_GND, _S_AIR = 0.24, 0.12   # px per metre cross-track: ground detail -> airborne pattern overview
+_AS_GND, _AS_AIR = 0.72, 0.36  # px per metre of ALTITUDE — exaggerated vs the (foreshortened) ground scale
+                             # so climbs/descents read as slopes and drop lines dominate the vertical
+_RWY_W = 4.0                  # runway stroke width in px (visual only; sub-pixel at this scale)
+# Dash marks on the ground track and future path are anchored by DISTANCE too — the dash analogue of the
+# drop-line rule: ON intervals sit at fixed meters of flown path, so every mark is glued to its own world
+# point — it appears when the aircraft passes it and never crawls. (A per-frame restart at the moving
+# window edge made the dashes slide as fixes aged out of the tail — the "moving" dotted line.) Meters are
+# chosen so the SURFACE map keeps its old 4/5 px density at ground scale _S_GND.
+_DASH_GND = (4.0 / _S_GND, 5.0 / _S_GND)    # (on, gap) meters of flown path — white ground track
+_DASH_HEAD = (5.0 / _S_GND, 4.0 / _S_GND)    # (on, gap) meters of flown path — gray future path
+
+# The airplane glyph is a LOW-POLY 3D MODEL in BODY coordinates (x right, y forward, z up; px): a real
+# light-aircraft scan mesh quadric-decimated to these 260 triangles over 132 shared verts, uniformly scaled
+# so its max extent matches the old glyph. _scene_at rotates every vertex AND face normal by this instant's
+# roll/pitch into world axes, culls faces pointing away from the camera, shades each visible face by how
+# much it points UP (top bright orange, belly/side dark) and draws far-to-near — real volume with honest
+# shading instead of a flat decal. Vertical offsets carry the same altitude exaggeration as everything
+# else — the ratio between the two scales, constant by design.
+_PLANE_LIFT = _AS_GND / _S_GND
+
+
+def _plane_model():
+    """Shared model data: vertex list (body px), face index triples ordered so cross(v1-v0, v2-v0) points
+    OUTWARD, and the precomputed unit body normals. Identical construction in both mirrors."""
+    verts = [
+        (1.52, -11.22, 0.81), (0.93, 10.2, 2.02), (6.42, -10.5, 0.44), (-1.34, -12.64, 1.13),
+        (-7.66, -0.89, 0.51), (-0.54, -12.49, 1.24), (-1.49, -11.38, 0.04), (1.45, -11.37, 0.03),
+        (-3.26, 4.35, -0.81), (-1.27, -12.64, -0.94), (3.23, 4.34, -0.8), (2.83, -1.63, -0.86),
+        (-2.72, 2.09, 0.55), (3.49, 5.62, -5.7), (9.65, 4.69, -0.09), (4.12, 5.27, -3.53),
+        (0.4, 11.12, 1.47), (4.19, 3.96, -6.4), (1.06, 10.35, 0.9), (0.98, 11.57, -0.71),
+        (2.75, 5.26, -0.04), (2.75, 2.91, 0.43), (-0.15, 12.64, -0.29), (1.7, 10.32, 1.3),
+        (0.46, 10.37, -0.92), (14.43, 0.38, 1.31), (14.5, 4.26, 0.51), (1.05, -1.51, -2.49),
+        (14.37, 0.35, 0.43), (0.38, -7.9, -1.63), (4.13, 3.29, -3.24), (-14.47, 0.37, 1.26),
+        (6.36, -10.58, 1.03), (2.69, -1.89, -1.91), (1.05, 5.73, -2.4), (6.4, -8.55, 1.14),
+        (8.31, -0.75, 0.59), (1.92, -8.0, 1.31), (-14.5, 3.98, 1.27), (-14.5, 4.26, 0.49),
+        (2.37, 5.79, -1.71), (2.0, -8.01, 0.46), (-2.6, 5.26, -0.88), (3.52, 2.21, -4.81),
+        (-1.12, 5.34, 2.8), (-3.81, 3.05, -0.77), (3.16, 4.02, -6.34), (6.42, -8.54, 0.51),
+        (-1.16, 3.7, 4.57), (-0.64, 1.97, 4.82), (-2.35, 4.63, 2.09), (2.61, -0.69, 2.09),
+        (2.01, -0.87, 3.61), (3.16, 3.18, -3.2), (3.21, 5.5, -3.86), (-2.01, -0.83, 3.61),
+        (-2.58, -0.51, 2.04), (-3.17, 3.29, -3.22), (-1.67, 10.27, 1.46), (3.18, 4.5, -3.04),
+        (-2.17, 9.26, -0.08), (-1.91, -8.01, 1.35), (-0.92, 9.2, 2.28), (14.49, 4.01, 1.28),
+        (1.24, -12.63, 1.07), (-1.51, 10.76, -3.13), (-1.09, 10.12, -1.36), (-0.25, 11.04, -1.04),
+        (-0.72, 10.37, 1.18), (-6.59, 3.07, 0.7), (-1.61, -11.43, 0.78), (-0.62, 11.88, 1.27),
+        (-6.49, -10.55, 0.71), (-6.42, -8.54, 1.15), (-2.76, 5.27, -0.04), (-2.79, -1.57, -0.85),
+        (-0.07, -0.73, 4.27), (2.17, 9.23, -0.05), (2.83, -1.52, 0.3), (-2.86, -1.58, 0.2),
+        (-1.1, -1.69, -2.47), (1.01, 10.3, -1.21), (-1.02, -2.4, 2.87), (1.02, -2.38, 2.85),
+        (3.3, 3.07, -0.8), (-9.36, 4.71, -0.12), (0.25, -11.96, 6.29), (4.02, 4.34, -0.73),
+        (0.38, -9.44, 6.44), (-3.84, 5.7, -5.52), (-3.18, 4.85, -3.21), (-3.19, 4.31, -6.32),
+        (-3.49, 2.22, -5.03), (2.59, 5.2, -0.86), (0.81, -9.78, 1.58), (2.5, 5.37, 2.1),
+        (-3.59, 11.05, -2.42), (-2.42, 5.53, -1.72), (-1.03, 5.62, -2.42), (1.92, 4.85, 2.52),
+        (-4.18, 3.25, -3.25), (-14.47, 0.38, 0.45), (-2.7, -1.83, -1.9), (-4.19, 3.8, -6.44),
+        (-0.43, -9.47, 6.35), (-4.15, 4.73, -3.01), (-2.72, 11.19, -4.17), (-1.17, 10.74, -0.43),
+        (0.54, -7.26, 1.92), (-0.78, -9.63, 1.71), (0.38, -7.54, -5.65), (-0.46, -7.64, -5.08),
+        (-0.07, -9.05, -6.39), (-0.31, -11.95, 6.4), (-2.6, -2.13, 2.13), (0.36, -9.54, -4.95),
+        (1.25, -12.62, -0.96), (0.38, -8.1, -4.11), (-0.31, -7.73, -1.65), (0.66, 3.41, 4.97),
+        (1.4, 10.92, 3.79), (1.61, 3.41, 4.02), (-2.01, -8.02, 0.48), (-0.52, -8.51, -1.63),
+        (-0.35, -9.45, -4.71), (-6.39, -8.54, 0.51), (2.9, 10.85, 4.69), (1.22, 11.11, 0.86),
+        (-4.03, 4.34, -0.73), (-0.61, -7.31, 1.97), (3.38, 11.02, 2.83), (-7.96, -0.84, -0.33)
+    ]
+    faces = [
+        (127, 22, 71), (19, 22, 127), (19, 67, 22), (107, 71, 22), (22, 67, 107), (16, 127, 71), (120, 126, 130),
+        (16, 130, 127), (16, 120, 130), (106, 107, 67), (96, 107, 106), (71, 68, 16), (65, 106, 67), (107, 68, 71),
+        (16, 127, 120), (107, 65, 67), (96, 65, 107), (67, 19, 24), (19, 127, 18), (120, 127, 130), (96, 106, 65),
+        (120, 130, 126), (16, 18, 127), (107, 67, 24), (24, 19, 18), (68, 18, 16), (66, 24, 81), (66, 107, 24),
+        (24, 23, 81), (18, 23, 24), (107, 58, 68), (18, 1, 23), (58, 1, 68), (68, 1, 18), (58, 62, 1),
+        (107, 66, 60), (58, 107, 60), (81, 23, 77), (81, 77, 40), (34, 81, 40), (66, 81, 34), (74, 58, 60),
+        (1, 95, 23), (23, 95, 77), (1, 99, 95), (77, 95, 20), (74, 50, 58), (77, 20, 40), (62, 58, 50),
+        (66, 97, 60), (66, 34, 98), (97, 74, 60), (62, 99, 1), (66, 98, 97), (99, 62, 44), (44, 62, 50),
+        (97, 42, 74), (13, 54, 15), (89, 105, 90), (13, 15, 17), (91, 89, 90), (40, 20, 93), (44, 119, 99),
+        (17, 46, 13), (93, 20, 14), (17, 15, 30), (15, 54, 59), (74, 12, 50), (74, 42, 85), (103, 89, 91),
+        (14, 87, 93), (42, 8, 128), (20, 63, 14), (121, 99, 119), (89, 100, 105), (39, 74, 85), (103, 100, 89),
+        (105, 128, 90), (59, 87, 15), (97, 102, 42), (39, 38, 74), (128, 8, 90), (93, 87, 10), (46, 54, 13),
+        (59, 10, 87), (84, 87, 14), (12, 56, 50), (54, 53, 59), (102, 75, 42), (14, 63, 26), (21, 63, 20),
+        (50, 48, 44), (57, 91, 90), (15, 87, 30), (20, 95, 21), (10, 84, 93), (8, 42, 45), (12, 74, 69),
+        (48, 119, 44), (46, 53, 54), (53, 10, 59), (74, 38, 69), (91, 57, 92), (46, 43, 53), (90, 8, 57),
+        (105, 100, 128), (95, 51, 21), (53, 84, 10), (45, 42, 75), (95, 99, 51), (34, 27, 98), (40, 93, 11),
+        (45, 57, 8), (84, 14, 11), (100, 45, 128), (30, 87, 84), (100, 57, 45), (84, 53, 30), (93, 84, 11),
+        (91, 92, 103), (42, 128, 85), (46, 17, 43), (103, 92, 100), (17, 30, 43), (34, 40, 27), (100, 92, 57),
+        (48, 49, 119), (53, 43, 30), (128, 45, 131), (52, 99, 121), (45, 75, 131), (85, 128, 131), (14, 26, 28),
+        (38, 31, 69), (121, 119, 52), (21, 36, 63), (50, 55, 48), (55, 49, 48), (40, 33, 27), (78, 36, 21),
+        (102, 97, 98), (38, 39, 31), (85, 101, 39), (21, 51, 78), (56, 55, 50), (69, 31, 4), (52, 51, 99),
+        (40, 11, 33), (76, 119, 49), (26, 63, 28), (39, 101, 31), (27, 80, 98), (119, 76, 52), (55, 76, 49),
+        (28, 63, 25), (12, 114, 56), (98, 80, 102), (63, 36, 25), (28, 25, 36), (14, 28, 11), (85, 131, 101),
+        (101, 131, 31), (11, 28, 36), (12, 69, 4), (31, 131, 4), (12, 4, 79), (82, 55, 56), (82, 76, 55),
+        (11, 36, 78), (131, 75, 4), (4, 75, 79), (12, 79, 114), (51, 52, 83), (52, 76, 83), (56, 114, 82),
+        (33, 11, 78), (102, 79, 75), (76, 82, 83), (102, 80, 9), (83, 37, 51), (27, 29, 80), (27, 33, 29),
+        (78, 51, 41), (41, 51, 37), (41, 33, 78), (102, 9, 79), (61, 82, 114), (82, 129, 83), (29, 118, 80),
+        (82, 61, 129), (33, 41, 116), (29, 33, 116), (80, 118, 123), (80, 123, 9), (83, 108, 37), (83, 129, 108),
+        (79, 122, 114), (79, 9, 122), (37, 108, 94), (61, 114, 122), (117, 110, 111), (111, 118, 117), (118, 29, 117),
+        (129, 109, 104), (129, 104, 108), (111, 110, 112), (47, 41, 37), (125, 61, 122), (125, 73, 61), (88, 108, 104),
+        (6, 122, 9), (108, 88, 94), (47, 37, 35), (111, 124, 118), (117, 29, 115), (124, 123, 118), (123, 115, 29),
+        (61, 73, 70), (123, 124, 115), (41, 47, 7), (125, 72, 73), (122, 6, 125), (112, 110, 117), (41, 7, 116),
+        (37, 0, 35), (47, 35, 32), (109, 129, 61), (117, 115, 112), (125, 6, 72), (112, 124, 111), (112, 115, 124),
+        (47, 32, 2), (0, 37, 64), (94, 64, 37), (104, 113, 88), (86, 94, 88), (123, 29, 9), (47, 2, 7),
+        (0, 32, 35), (29, 116, 9), (73, 72, 70), (72, 6, 70), (7, 2, 32), (70, 3, 61), (3, 109, 61),
+        (88, 113, 86), (7, 32, 0), (6, 3, 70), (109, 3, 5), (7, 0, 64), (109, 113, 104), (5, 113, 109),
+        (7, 64, 116), (64, 94, 86), (5, 86, 113), (9, 3, 6), (5, 64, 86), (5, 3, 64), (116, 64, 9),
+        (3, 9, 64)
+    ]
+    norms = []
+    for f in faces:  # outward face normal = normalized cross of its first two edges
+        a = tuple(verts[f[1]][i] - verts[f[0]][i] for i in range(3))
+        b = tuple(verts[f[2]][i] - verts[f[0]][i] for i in range(3))
+        n = (a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0])
+        m = math.sqrt(sum(x * x for x in n))
+        norms.append(tuple(x / m for x in n))
+    return verts, faces, norms
+
+
+_PLANE_V, _PLANE_F, _PLANE_N = _plane_model()
+_DONE = (249, 115, 22, 255)               # orange — flown path + the glyph's fully up-lit faces
+_DONE_SOFT = (249, 115, 22, 170)          # dotted drop lines off the flown path
+_TODO = (148, 163, 184, 200)              # slate-gray — not-yet-flown path
+_GND_COL = (226, 232, 240, 225)           # white ground-track line + current drop/circle
+_RWY_COL = (248, 250, 252, 235)           # runways: thick white strokes
+_LABEL = (203, 213, 225, 235)
+_NEEDLE_N, _NEEDLE_S = (248, 113, 113, 240), (241, 245, 249, 235)  # compass halves
+
+
+def _fmt_clock(t: float) -> str:
+    t = int(t)
+    return f"{t // 3600}:{(t % 3600) // 60:02d}:{t % 60:02d}"
+
+
+# ------------------------------------------------------------- geometry ----
+
+def _world(points, field):
+    """Raw fixes -> shared WORLD frame — the exact math mirrored by the web's worldFrame(): local ENU
+    meters + altitude m per fix, resolved bearings forward/back-filled, runways in world meters, cluster
+    anchor. Scenes are NOT precomputed per fix: both surfaces interpolate this at render time
+    (_fix_at/_scene_at) so the HUD GLIDES between the ~1 Hz fixes instead of stepping once per second."""
+    pts = [p for p in points if p.get("lat") is not None and p.get("lon") is not None]
+    n_pts = len(pts)
+    lats = [float(p["lat"]) for p in pts]
+    lons = [float(p["lon"]) for p in pts]
+    lat0, lon0 = sum(lats) / n_pts, sum(lons) / n_pts
+    kx = 111320.0 * math.cos(math.radians(lat0))  # m per degree longitude at this latitude
+
+    e = [(lo - lon0) * kx for lo in lons]
+    n = [(la - lat0) * 110540.0 for la in lats]
+    a = [float(p["agl_ft"]) * 0.3048 if p.get("agl_ft") is not None else 0.0 for p in pts]  # AGL ft -> m
+    ts = [float(p["t"]) for p in pts]
+
+    # View bearing per fix — already RESOLVED upstream in gps.channels(); defensively forward-filled and
+    # backfilled here too (a log that never carried a course falls to 0.0).
+    brgs, last = [], None
+    for p in pts:
+        if p.get("course_deg") is not None:
+            last = float(p["course_deg"])
+        brgs.append(last)
+    first_ok = next((b for b in brgs if b is not None), 0.0)
+    brgs = [first_ok if b is None else b for b in brgs]
+
+    rwy_world = []
+    for r in (field or {}).get("runways") or []:
+        le = ((float(r["le_lon"]) - lon0) * kx, (float(r["le_lat"]) - lat0) * 110540.0)
+        he = ((float(r["he_lon"]) - lon0) * kx, (float(r["he_lat"]) - lat0) * 110540.0)
+        rwy_world.append((le, he, str(r["le_ident"]), str(r["he_ident"])))
+    ap = (field or {}).get("airport") or {}
+    anchor = None
+    if rwy_world:
+        xs = [q[0] for rw in rwy_world for q in (rw[0], rw[1])]
+        ys = [q[1] for rw in rwy_world for q in (rw[0], rw[1])]
+        anchor = (sum(xs) / len(xs), sum(ys) / len(ys))
+
+    # Which fixes carry a drop line: cumulative flown distance crosses every _DROP_EVERY_FT-th boundary.
+    # Computed ONCE over the whole track, so anchors are absolute world points — a drop appears when the
+    # aircraft passes it and stays glued there forever (equal spacing by DISTANCE, not time).
+    d_m = _DROP_EVERY_FT * 0.3048
+    s_cum, anchored = [0.0], [False]
+    for j in range(1, n_pts):
+        s_cum.append(s_cum[-1] + math.hypot(e[j] - e[j - 1], n[j] - n[j - 1]))
+        anchored.append(int(s_cum[j] // d_m) > int(s_cum[j - 1] // d_m))
+    return {"pts": pts, "e": e, "n": n, "a": a, "ts": ts, "s": s_cum, "brgs": brgs, "rwy": rwy_world,
+            "anchor": anchor, "airport": ap, "lat0": lat0, "lon0": lon0, "kx": kx, "anchored": anchored}
+
+
+def _fix_at(w, t):
+    """THE geometry smoothing rule — identical in both mirrors: linearly interpolate the surrounding raw
+    fixes' POSITION and HEIGHT at time t (bearing on the shortest arc); HOLD a's values when there is no
+    next fix or the gap exceeds _STALE_S; None before coverage or once the last fix ages past _STALE_S.
+    Only GEOMETRY interpolates — it is what makes the glyph glide. Text channels deliberately do NOT:
+    every card cell shows the last raw measurement, held until the next fix replaces it (blank when
+    stale). A number jittering between samples would be fabricated precision."""
+    ts = w["ts"]
+    i = bisect.bisect_right(ts, t)  # count of raw fixes at or before t
+    if i == 0:
+        return None  # before coverage -> honestly blank
+    a = w["pts"][i - 1]
+    ta = float(a["t"])
+    if t - ta > _STALE_S:
+        return None  # stale -> honestly blank
+    b = w["pts"][i] if i < len(w["pts"]) else None
+    keys = ("lat", "lon", "agl_ft", "bank_deg", "pitch_deg", "turn_bank_deg",
+            "path_angle_deg")  # geometry only — the cards read raw held fixes, never this dict
+    r = {}
+    if b is not None and (float(b["t"]) - ta) <= _STALE_S:
+        f = (t - ta) / (float(b["t"]) - ta)
+        for key in keys:
+            va, vb = a.get(key), b.get(key)
+            if va is not None and vb is not None:
+                r[key] = float(va) + (float(vb) - float(va)) * f
+            elif va is not None:
+                r[key] = float(va)  # channel only exists on one side -> hold, never invent
+        ba, bb = w["brgs"][i - 1], w["brgs"][i]
+        d = ((bb - ba + 180.0) % 360.0) - 180.0  # shortest arc, always
+        r["brg"] = (ba + d * f) % 360.0
+    else:
+        for key in keys:
+            if a.get(key) is not None:
+                r[key] = float(a[key])
+        r["brg"] = w["brgs"][i - 1]
+    return r
+
+
+def _dash_segs(pts, sv, on_m, gap_m):
+    """Polyline dashed at FIXED flown-distance positions — the dash analogue of the drop-line rule: ON
+    intervals are [k·P, k·P+on) meters of ABSOLUTE path distance (P = on+gap), so every mark is glued to
+    its own world point and never crawls as fixes age out of the window. Returns one 2-point segment per
+    visible dash, clipped where it crosses a boundary. Identical arithmetic in the web mirror."""
+    p = on_m + gap_m
+    segs = []
+    for (x1, y1), (x2, y2), s1, s2 in zip(pts, pts[1:], sv, sv[1:]):
+        if s2 <= s1:
+            continue  # zero ground displacement -> no dash marks to draw there
+        k = math.floor(s1 / p)
+        while k * p < s2:
+            a, b = max(s1, k * p), min(s2, k * p + on_m)
+            if b > a:
+                f1, f2 = (a - s1) / (s2 - s1), (b - s1) / (s2 - s1)
+                segs.append([[x1 + (x2 - x1) * f1, y1 + (y2 - y1) * f1],
+                             [x1 + (x2 - x1) * f2, y1 + (y2 - y1) * f2]])
+            k += 1
+    return segs
+
+
+def _scene_at(w, t, tail_s=_TAIL_S, head_s=_HEAD_S, zoom=1.0):
+    """The scene drawn at time t: raw fixes within [t-tail_s, t+head_s] projected into the interpolated
+    fix's heading-up chase frame, with that interpolated point appended as the live tip of tail/gnd/head —
+    so the flown line always ends exactly under the gliding glyph. gnd/head come back as LISTS OF DASH
+    SEGMENTS anchored to absolute flown distance (never crawl); tail is the solid orange polyline. Dynamic
+    tilt/zoom ramp on THIS instant's height; None (blank) when _fix_at says there is no honest data."""
+    r = _fix_at(w, t)
+    if r is None:
+        return None
+    ts, e, n, a, s = w["ts"], w["e"], w["n"], w["a"], w["s"]
+    tl_end = bisect.bisect_left(ts, t)  # raw fixes strictly before t (the current position IS r now)
+    after = bisect.bisect_right(ts, t)  # ...and strictly after start here
+    lo = bisect.bisect_left(ts, t - tail_s)
+    hi = bisect.bisect_right(ts, t + head_s)
+
+    b = math.radians(r["brg"])
+    sb, cb = math.sin(b), math.cos(b)
+    ei0 = (float(r["lon"]) - w["lon0"]) * w["kx"]  # interpolated position = the frame origin
+    ni0 = (float(r["lat"]) - w["lat0"]) * 110540.0
+    h0 = float(r["agl_ft"]) * 0.3048 if r.get("agl_ft") is not None else 0.0
+
+    # Dynamic view: linear ramp on THIS instant's height — top-down map + close zoom on the surface;
+    # chase-cam (behind & slightly above) foreshortened view + overview zoom by _RAMP_M m AGL.
+    g = min(1.0, max(0.0, h0 / _RAMP_M))
+    s_i = (_S_GND + (_S_AIR - _S_GND) * g) * zoom      # px per metre cross-track for this scene
+    as_i = (_AS_GND + (_AS_AIR - _AS_GND) * g) * zoom  # px per metre of altitude for this scene
+    tilt_i = 1.0 - (1.0 - _TILT_AIR) * g               # ground foreshortening factor
+
+    def tf(ea, na, ha=None):
+        """ENU meters -> screen px in THIS instant's frame; ha=None projects onto the ground. ABSOLUTE
+        AGL lifts the point vertically (exaggerated on purpose)."""
+        de, dn = ea - ei0, na - ni0
+        along, cross = de * sb + dn * cb, de * cb - dn * sb
+        x = _CX + cross * s_i
+        y = _CY - along * s_i * tilt_i  # ground foreshortened toward the horizon (airborne)
+        if ha is not None:
+            y -= ha * as_i
+        return (x, y)
+
+    rp, gp = tf(ei0, ni0, h0), tf(ei0, ni0)  # the aircraft's lifted point + its ground shadow
+    tail = [tf(e[j], n[j], a[j]) for j in range(lo, tl_end)] + [rp]
+    # Flown distance AT the interpolated tip — same interpolation _fix_at applied to position (held when
+    # there is no next fix or the gap went stale), so dash boundaries keep landing on fixed world points.
+    ta = ts[after - 1]
+    if after < len(ts) and (ts[after] - ta) <= _STALE_S:
+        s_tip = s[after - 1] + (s[after] - s[after - 1]) * ((t - ta) / (ts[after] - ta))
+    else:
+        s_tip = s[after - 1]
+    gnd = _dash_segs([tf(e[j], n[j]) for j in range(lo, tl_end)] + [gp],
+                     [s[j] for j in range(lo, tl_end)] + [s_tip], *_DASH_GND)
+    head = _dash_segs([rp] + [tf(e[j], n[j], a[j]) for j in range(after, hi)],
+                      [s_tip] + [s[j] for j in range(after, hi)], *_DASH_HEAD)
+
+    # Drop lines: current fix first (drawn white with the ringed circle), then every ANCHORED fix in the
+    # window — anchors were picked once in _world at equal-distance spacing, so each drop appears when the
+    # aircraft passes it and stays glued to its own world point forever. Identical rule in both mirrors.
+    drops = [[rp, gp]]
+    for j in range(tl_end - 1, lo - 1, -1):
+        if w["anchored"][j]:
+            drops.append([tf(e[j], n[j], a[j]), tf(e[j], n[j])])
+
+    # The airplane glyph — a LOW-POLY 3D MODEL: every body-coordinate vertex AND face normal rotated by this
+    # instant's pitch/roll into world axes (MEASURED bank/pitch where calibrated; else the track-derived pair,
+    # which feeds ONLY this glyph and never a card cell). Faces pointing away from the camera are culled;
+    # each visible one is shaded by how much it points UP (top bright orange, belly/side dark) and drawn
+    # far-to-near. Wings-level with no attitude data = a clean top-lit model, nose along the flight path.
+    bv = r.get("bank_deg")
+    if bv is None:
+        bv = r.get("turn_bank_deg")
+    pv = r.get("pitch_deg")
+    if pv is None:
+        pv = r.get("path_angle_deg")
+    th = math.radians(float(pv)) if pv is not None else 0.0
+    ph = math.radians(float(bv)) if bv is not None else 0.0
+    ct, st = math.cos(th), math.sin(th)
+    cf, sf = math.cos(ph), math.sin(ph)
+    f3e, f3n, f3u = sb * ct, cb * ct, st                                       # nose axis in (E, N, up)
+    l3e, l3n, l3u = cb * cf + sb * st * sf, -sb * cf + cb * st * sf, -ct * sf  # right-wing axis
+    u3e, u3n, u3u = l3n * f3u - l3u * f3n, l3u * f3e - l3e * f3u, l3e * f3n - l3n * f3e  # body-up axis
+    k = _PLANE_LIFT                                   # vertical exaggeration the model inherits
+    nmag = math.hypot(k, tilt_i)
+    vce, vcn, vcw = -k * sb / nmag, -k * cb / nmag, tilt_i / nmag  # unit toward camera (back + up)
+    die, din, diu = k * sb / nmag, k * cb / nmag, -tilt_i / nmag   # into screen — painter sort runs on this
+    lit = []
+    for f, nb in zip(_PLANE_F, _PLANE_N):
+        ne = nb[0] * l3e + nb[1] * f3e + nb[2] * u3e
+        nn = nb[0] * l3n + nb[1] * f3n + nb[2] * u3n
+        nu = nb[0] * l3u + nb[1] * f3u + nb[2] * u3u
+        if ne * vce + nn * vcn + nu * vcw <= 1e-9:
+            continue  # faces away from (or exactly edge-on to) the camera — hidden on a solid object
+        pts, dz = [], 0.0
+        for i in f:
+            bx, by, bz = _PLANE_V[i]
+            qe = bx * l3e + by * f3e + bz * u3e
+            qn = bx * l3n + by * f3n + bz * u3n
+            qu = bx * l3u + by * f3u + bz * u3u
+            pts.append((rp[0] + (qe * cb - qn * sb), rp[1] - (qe * sb + qn * cb) * tilt_i - qu * k))
+            dz += qe * die + qn * din + qu * diu
+        g = 0.35 + 0.65 * max(0.0, nu)  # shade by UP-facingness of the normal: top bright, belly dark
+        lit.append((round(dz / len(f) * 1000), pts, (round(249 * g), round(115 * g), round(22 * g))))
+    lit.sort(key=lambda x: -x[0])  # far faces first — quantized so both languages order EXACT ties alike
+    plane = [{"pts": p, "rgb": c} for _, p, c in lit]
+
+    rwys_screen = [
+        {"le": tf(rw[0][0], rw[0][1]), "he": tf(rw[1][0], rw[1][1]), "li": rw[2], "hi": rw[3]}
+        for rw in w["rwy"]
+    ]
+    # Smart label sides: rank runways by mean screen-x so a parallel pair's designators sit on their
+    # OUTSIDE; a lone runway centers over its ends — identical rule in both mirrors.
+    if rwys_screen:
+        mids = sorted(range(len(rwys_screen)),
+                      key=lambda kk: (rwys_screen[kk]["le"][0] + rwys_screen[kk]["he"][0]) / 2.0)
+        for rank, kk in enumerate(mids):
+            rwys_screen[kk]["side"] = 0 if len(mids) == 1 else (-1 if rank == 0 else (1 if rank == len(mids) - 1 else 0))
+    f_screen = None
+    if w["anchor"]:
+        ax, ay = tf(w["anchor"][0], w["anchor"][1])
+        # IDENT sits just OUTSIDE the cluster's screen-right edge — a point right of every runway
+        # endpoint can never sit on a runway stroke, no matter how the view rotates. Left-aligned draw.
+        rx = max(q[0] for rw in rwys_screen for q in (rw["le"], rw["he"])) if rwys_screen else ax
+        f_screen = {"x": rx + 6.0, "y": ay + 5.0, "ident": w["airport"].get("ident", "")}
+
+    return {"tilt": tilt_i, "tail": tail, "head": head, "gnd": gnd, "drops": drops, "plane": plane,
+            "rwy": rwys_screen, "field": f_screen, "north": {"ux": -sb, "uy": -cb}}
+
+
+# ------------------------------------------------------------- rendering ----
+
+def _text(draw, xy, txt, fill, font, sc, anchor=None):
+    """HUD text with a soft drop shadow AND a thin dark outline so glyphs pop over ANY footage (bright
+    sky included) — no background slab. PIL has no blur: stacked translucent copies at increasing offsets
+    fake it (the supersampled raster + Lanczos downsample soften the edges), and the main glyphs get a
+    stroke for hard edge contrast. Offsets and stroke carry the draw scale `sc` — without that they would
+    be sub-pixel after downsampling, which is what made burned text wash out over bright sky."""
+    x, y = xy
+    for o, a in ((3.0, 60), (2.0, 110), (1.2, 190)):
+        draw.text((x + o * sc, y + o * sc), txt, fill=(0, 0, 0, a), font=font, anchor=anchor)
+    draw.text((x, y), txt, fill=fill, font=font, anchor=anchor,
+              stroke_width=max(1, round(0.35 * sc)), stroke_fill=(8, 12, 20, 200))
+
+
+def _polyline(draw, pts, color, width):
+    for a, b in zip(pts, pts[1:]):
+        draw.line([a, b], fill=color, width=width)
+
+
+def _dashed(draw, pts, color, width, on=5.0, gap=4.0):
+    """Polyline drawn with an on/off dash — mirrors the web SVG's stroke-dasharray."""
+    if len(pts) < 2:
+        return
+    state_on, remain, used = True, on, 0.0
+    for (x1, y1), (x2, y2) in zip(pts, pts[1:]):
+        ln = math.hypot(x2 - x1, y2 - y1)
+        if ln <= 0:
+            continue
+        ux, uy = (x2 - x1) / ln, (y2 - y1) / ln
+        walked = 0.0
+        while walked < ln - 1e-9:
+            take = min(ln - walked, remain - used)
+            if state_on:
+                draw.line(
+                    [(x1 + ux * walked, y1 + uy * walked), (x1 + ux * (walked + take), y1 + uy * (walked + take))],
+                    fill=color, width=width,
+                )
+            walked += take
+            used += take
+            if used >= remain - 1e-9:
+                state_on = not state_on
+                remain = on if state_on else gap
+                used = 0.0
+
+
+def _draw_card(pos, t_global, font_v, font_l, s):
+    """Full-width top-band canvas for one fix (blank cells where a channel carries no data).
+
+    Two labeled groups so per-cell labels stay short: the GPS chip crowns the four channels that come
+    off the track log (GNSS altitude / ground speed); the MOTION chip crowns the iPad motion-sensor
+    trio. The stitched clock is its OWN element, right-aligned at the band's top-right corner. `s` =
+    k*_SS: drawn SUPER-SAMPLED and downsampled to native px by the caller (see _burn_window)."""
+    from PIL import Image, ImageDraw
+
+    card = Image.new("RGBA", (round(_CARD_W * s), round(_CARD_H * s)), (0, 0, 0, 0))
+    dc = ImageDraw.Draw(card)
+    cells = [
+        ("GPS", "AGL(ft)", f"{round(float(pos['agl_ft'])):,}" if pos and pos.get("agl_ft") is not None else "\u2014"),
+        (None, "MSL(ft)", f"{round(float(pos['ele_ft'])):,}" if pos and pos.get("ele_ft") is not None else "\u2014"),
+        (None, "GS(kt)", f"{float(pos['gs_kt']):.0f}" if pos and pos.get("gs_kt") is not None else "\u2014"),
+        (None, "VS(fpm)", f"{round(float(pos['fpm'])):,}" if pos and pos.get("fpm") is not None else "\u2014"),
+        ("MOTION", "BANK", f"{float(pos['bank_deg']):+.0f}\u00b0" if pos and pos.get("bank_deg") is not None else "\u2014"),
+        (None, "PITCH", f"{float(pos['pitch_deg']):+.0f}\u00b0" if pos and pos.get("pitch_deg") is not None else "\u2014"),
+        (None, "G", f"{float(pos['g_load']):.1f}" if pos and pos.get("g_load") is not None else "\u2014"),
+    ]
+    for c, (chip, label, value) in enumerate(cells):
+        x = (_MARGIN + c * _CELL_W) * s
+        if chip:  # group tag above its cluster
+            _text(dc, (x, 2 * s), chip, _DONE, font_l, s)
+        _text(dc, (x, 30 * s), label, _LABEL, font_l, s)
+        if value:
+            _text(dc, (x, 52 * s), value, (255, 255, 255, 245), font_v, s)
+    _text(dc, ((_CARD_W - _MARGIN) * s, 30 * s), f"T+{_fmt_clock(t_global)}", _LABEL, font_l, s, anchor="ra")
+    return card
+
+
+def _draw_panel(sc, s):
+    """One fix's oblique scene rasterized at SUPER-SAMPLE scale `s` (= k*_SS; downsampled to native by
+    the caller): white ground track + orange airborne path under the fixed glyph."""
+    from PIL import Image, ImageDraw
+
+    panel = Image.new("RGBA", (round(_PW * s), round(_PH * s)), (0, 0, 0, 0))
+    if sc is None:
+        return panel
+    dp = ImageDraw.Draw(panel)
+    sp = lambda p: (p[0] * s, p[1] * s)
+
+    for r in sc["rwy"]:  # real runways: thick white strokes + small designator at each threshold
+        dp.line([sp(r["le"]), sp(r["he"])], fill=_RWY_COL, width=max(1, int(round(_RWY_W * s))))
+        for pt, lab in ((r["le"], r["li"]), (r["he"], r["hi"])):
+            w = dp.textlength(lab, font=_FONT_R)  # _FONT_R is already loaded at design-px × s
+            # Smart side: a parallel pair's labels sit on their OUTSIDE edges (screen-left runway's
+            # label to its left, right one's to its right); a lone runway centers over its ends.
+            x = pt[0] * s - w - 3.0 * s
+            if r["side"] > 0:
+                x = pt[0] * s + 3.0 * s
+            elif r["side"] < 0:
+                x = pt[0] * s - w - 3.0 * s
+            else:
+                x = pt[0] * s - w / 2.0
+            _text(dp, (x, (pt[1] - 17) * s), lab, _LABEL, _FONT_R, s)
+    f = sc["field"]
+    if f:  # airport IDENT — left-aligned just outside the cluster's screen-right edge
+        _text(dp, (f["x"] * s, f["y"] * s), f["ident"], _LABEL, _FONT_L, s)
+
+    for pa, pg in sc["gnd"]:  # white ground track: dashes glued to fixed flown-distance marks
+        dp.line([sp(pa), sp(pg)], fill=_GND_COL, width=max(1, int(round(2 * s))))
+    for k, (pa, pg) in enumerate(sc["drops"]):  # dotted verticals: altitude made visible
+        cur = k == 0
+        _dashed(dp, [sp(pa), sp(pg)], _GND_COL if cur else _DONE_SOFT, max(1, int(round(1 * s))),
+                on=2.0 * s, gap=3.0 * s)
+        r = (4.0 if cur else 1.5) * s
+        gx, gy = pg[0] * s, pg[1] * s
+        dp.ellipse([gx - r, gy - r, gx + r, gy + r], fill=_GND_COL if cur else _DONE_SOFT)
+    for pa, pb in sc["head"]:  # gray future path: same distance-anchored dashes
+        dp.line([sp(pa), sp(pb)], fill=_TODO, width=max(1, int(round(_HEAD_W * s))))
+    _polyline(dp, [sp(p) for p in sc["tail"]], _DONE, max(1, int(round(_TAIL_W * s))))
+
+    nr = sc["north"]  # red/white compass rose at the panel's bottom-right corner — which IS the video
+    cx2, cy2 = (_PW - 45) * s, (_PH - 45) * s  # frame's bottom-right corner (panel = that quadrant)
+    ux, uy = nr["ux"], nr["uy"]
+    px_, py_ = -uy, ux  # perpendicular
+    tip_n = (cx2 + ux * 16 * s, cy2 + uy * 16 * s)
+    tip_s = (cx2 - ux * 16 * s, cy2 - uy * 16 * s)
+    p_l, p_r = (cx2 + px_ * 5 * s, cy2 + py_ * 5 * s), (cx2 - px_ * 5 * s, cy2 - py_ * 5 * s)
+    dp.polygon([tip_n, p_l, p_r], fill=_NEEDLE_N)  # red half points to TRUE north (no letter needed:
+    dp.polygon([tip_s, p_l, p_r], fill=_NEEDLE_S)  # the red tip IS the north needle)
+    dp.ellipse([cx2 - 2 * s, cy2 - 2 * s, cx2 + 2 * s, cy2 + 2 * s], fill=(15, 23, 42, 220))
+
+    for fc in sc["plane"]:  # the aircraft itself — low-poly 3D model drawn face by face (far to near),
+        dp.polygon([sp(p) for p in fc["pts"]], fill=(*fc["rgb"], 255))  # each shaded by its up-facingness
+    return panel
+
+
+_FONT_V = None  # loaded lazily in _burn_window (PIL import lives there)
+_FONT_L = None
+_FONT_R = None  # small font for runway designators
+
+
+def probe_wh(path: str) -> tuple:
+    """(width, height) of a source file's video stream — the HUD scales to the REAL resolution."""
+    ffprobe = shutil.which("ffprobe") or "/opt/homebrew/bin/ffprobe"
+    out = subprocess.run(
+        [ffprobe, "-v", "error", "-select_streams", "v:0",
+         "-show_entries", "stream=width,height", "-of", "json", path],
+        capture_output=True, text=True, check=True, timeout=30,
+    )
+    st = json.loads(out.stdout)["streams"][0]
+    return int(st["width"]), int(st["height"])
+
+
+def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out_path: str, k: float):
+    """Composite HUD canvases onto ONE source segment's slice of a highlight window.
+
+    `w` is the shared world frame (raw ~1 Hz fixes); every canvas frame interpolates it at its own
+    instant (_fix_at/_scene_at) — the burned HUD GLIDES between fixes exactly like the live web HUD,
+    no longer stepping once per second. A clip boundary never truncates the look-ahead windows: at the
+    first frame of a clip the orange tail already holds the minutes before it and the gray head
+    continues past its end — exactly what the web preview showed the pilot.
+
+    Canvases are rasterized at k*_SS (k = realWidth/1920) then Lanczos-downsampled to NATIVE px — PIL
+    has no anti-aliasing, so this is what keeps stroke edges smooth instead of stair-stepped. Footage
+    is NEVER upscaled or downscaled."""
+    from PIL import Image, ImageFont
+    global _FONT_V, _FONT_L, _FONT_R
+    k2 = k * _SS
+    _FONT_V = ImageFont.truetype("/System/Library/Fonts/Menlo.ttc", round(40 * k2))
+    _FONT_L = ImageFont.truetype("/System/Library/Fonts/Menlo.ttc", round(20 * k2))
+    _FONT_R = ImageFont.truetype("/System/Library/Fonts/Menlo.ttc", round(9 * k2))
+
+    seg_off = float(src["timeline_offset"])
+    lo, hi = g_start - seg_off, min(g_end, seg_off + float(src["duration"])) - seg_off
+
+    def pipe(path_out, size):
+        return subprocess.Popen(
+            ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
+             "-s", f"{size[0]}x{size[1]}", "-r", str(_HUD_FPS), "-i", "-",
+             "-c:v", "ffv1", "-pix_fmt", "rgba", path_out],
+            stdin=subprocess.PIPE)
+
+    tmp = tempfile.mkdtemp(prefix="thud_hud_")
+    cards, panel_mov = os.path.join(tmp, "cards.mov"), os.path.join(tmp, "panel.mov")
+    cw, ch = round(_CARD_W * k), round(_CARD_H * k)
+    pw, ph = round(_PW * k), round(_PH * k)
+    pc, pp = pipe(cards, (cw, ch)), pipe(panel_mov, (pw, ph))
+    try:
+        n = int(math.ceil((hi - lo) * _HUD_FPS)) + 1
+        key_card = None
+        card_img = panel_img = None
+        for i in range(n):
+            tg = g_start + i / _HUD_FPS  # global stitched time this canvas frame stands for
+            idx = bisect.bisect_right(w["ts"], tg)
+            live = idx > 0 and (tg - float(w["pts"][idx - 1]["t"])) <= _STALE_S
+            sec = int(tg)  # the clock cell is the only channel that ticks between fixes
+            if (idx, live, sec) != key_card:  # text content changes ONLY on fix arrival / stale flip / second tick
+                key_card = (idx, live, sec)    # -> rasterize the band once per change, re-pipe bytes otherwise
+                card_img = _draw_card(w["pts"][idx - 1] if live else None, tg, _FONT_V, _FONT_L, k2).resize((cw, ch), Image.LANCZOS)
+            sc = _scene_at(w, tg, tail_s, head_s, zoom)  # interpolated GEOMETRY (None -> blank panel)
+            panel_img = _draw_panel(sc, k2).resize((pw, ph), Image.LANCZOS)
+            pc.stdin.write(card_img.tobytes())
+            pp.stdin.write(panel_img.tobytes())
+    finally:
+        for p in (pc, pp):
+            try:
+                p.stdin.close()
+            except BrokenPipeError:
+                pass
+            p.wait()
+
+    # Cards band across the TOP (full width; clock right-aligned inside it), panel flush into the
+    # bottom-right corner — both native px.
+    cmd = [
+        "ffmpeg", "-y", "-v", "error", "-ss", f"{lo:.3f}", "-to", f"{hi:.3f}", "-i", src["source"],
+        "-i", cards, "-i", panel_mov,
+        "-filter_complex",
+        f"[0:v][1:v]overlay=0:{round(24 * k)}[t1];[t1][2:v]overlay=W-w:H-h[out]",
+        "-map", "[out]", "-map", "0:a?",
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", out_path,
+    ]
+    subprocess.run(cmd, check=True)
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+def render_clips(run_dir: str) -> list:
+    """Burn every detected highlight window into <run_dir>/highlights/*.mp4 (called only AFTER the
+    pilot confirmed the clock alignment); updates highlights.json entries with run-relative clips."""
+    gdoc = load_gps(run_dir)
+    if not gdoc:
+        raise ValueError("render_clips requires a gps_track.json (run the gps stage first)")
+    fdoc = load_field(run_dir)
+    manifest = json.load(open(os.path.join(run_dir, "manifest.json")))
+    sources = manifest["sources"]
+    W, H = probe_wh(sources[0]["source"])  # footage keeps its native resolution; HUD scales to match
+    k = W / 1920.0
+    w = _world(gdoc["points"], fdoc or {})  # shared world frame; interpolation happens per canvas frame
+    cfg = load_run_config(run_dir)  # the pilot's persisted trail window + zoom drive the burned HUD too
+
+    hpath = os.path.join(run_dir, "highlights.json")
+    with open(hpath) as fh:
+        data = json.load(fh)
+    items = data.get("items", [])
+
+    out_dir = os.path.join(run_dir, "highlights")
+    os.makedirs(out_dir, exist_ok=True)
+    for stale in os.listdir(out_dir):  # clear previous pass's clips
+        if stale.endswith(".mp4"):
+            os.remove(os.path.join(out_dir, stale))
+
+    for item in items:
+        start, end = float(item["start"]), float(item["end"])
+        parts = []
+        tmp = tempfile.mkdtemp(prefix="thud_clip_")
+        try:
+            for src in sources:  # every segment the window overlaps, burned slice by slice
+                s0, s1 = float(src["timeline_offset"]), float(src["timeline_offset"]) + float(src["duration"])
+                gs, ge = max(start, s0), min(end, s1)
+                if ge <= gs:
+                    continue
+                part = os.path.join(tmp, f"part{len(parts)}.mp4")
+                _burn_window(src, w, cfg.tail_s, cfg.head_s, cfg.zoom, gs, ge, part, k)
+                parts.append(part)
+            if not parts:
+                continue
+            final = os.path.join(out_dir, f"{item['kind']}_{int(start)}s-{int(end)}s.mp4")
+            if len(parts) == 1:
+                os.replace(parts[0], final)
+            else:  # window spans a segment split — re-concat seamlessly (identical encode params)
+                list_path = os.path.join(tmp, "concat.txt")
+                with open(list_path, "w") as fh:
+                    for p in parts:
+                        fh.write(f"file '{os.path.abspath(p)}'\n")
+                subprocess.run(
+                    ["ffmpeg", "-y", "-v", "error", "-f", "concat", "-safe", "0", "-i", list_path,
+                     "-c", "copy", final],
+                    check=True,
+                )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+        item["clip"] = os.path.relpath(final, run_dir)
+
+    write_json(hpath, data)
+    return items

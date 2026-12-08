@@ -1,0 +1,82 @@
+:root {
+  --bg: #0f172a;
+  --panel: #1e293b;
+  --line: #334155;
+  --text: #e2e8f0;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, system-ui, sans-serif; }
+
+.topbar { display: flex; align-items: center; gap: 12px; padding: 14px 22px; border-bottom: 1px solid var(--line); position: sticky; top: 0; background: rgba(15, 23, 42, 0.92); backdrop-filter: blur(6px); z-index: 5; }
+.topbar h1 { font-size: 17px; margin: 0; letter-spacing: .02em; }
+.topbar .sub { color: var(--muted); font-size: 12px; }
+.topbar .spacer { flex: 1; }
+
+main { padding: 22px; max-width: 1400px; margin: 0 auto; }
+
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 14px; }
+.card { background: var(--panel); border-radius: 12px; padding: 16px; border: 1px solid var(--line); cursor: pointer; transition: border-color .15s; text-align: left; color: inherit; font: inherit; }
+.card:hover { border-color: var(--accent); }
+.card h3 { margin: 0 0 8px; font-size: 15px; }
+.kv { display: flex; flex-wrap: wrap; gap: 6px 14px; color: var(--muted); font-size: 12px; }
+.badge { display: inline-block; border-radius: 999px; padding: 1px 8px; font-size: 11px; background: #0b1220; border: 1px solid var(--line); color: var(--muted); }
+.badge.ok { color: #4ade80; border-color: #14532d; }
+
+.detail-head { display: flex; align-items: center; gap: 12px; margin-bottom: 14px; flex-wrap: wrap; }
+.detail-head h2 { margin: 0; font-size: 18px; }
+button.link, a.link { background: none; border: none; color: var(--accent); cursor: pointer; font: inherit; padding: 0; text-decoration: none; }
+a.link { align-self: center; }
+
+.clip-card { background: var(--panel); border-radius: 12px; padding: 14px; margin: 12px 0; border-left: 4px solid #64748b; }
+.clip-card.high { border-color: #ef4444; } .clip-card.medium { border-color: #f59e0b; } .clip-card.low { border-color: #22c55e; }
+.clip-card video { width: 100%; max-width: 640px; border-radius: 8px; margin-top: 8px; display: block; background: #000; }
+.time { font-variant-numeric: tabular-nums; color: var(--accent); font-size: 12px; }
+
+.empty { color: var(--muted); padding: 30px 0; text-align: center; }
+.error { background: #7f1d1d; border-radius: 10px; padding: 12px 16px; margin: 14px 0; font-size: 13px; }
+
+.clip-card label.field { display: block; margin: 10px 0; }
+.clip-card label.field > span { display: block; color: var(--muted); font-size: 12px; margin-bottom: 4px; }
+input, select, textarea { background: #0b1220; color: var(--text); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; font: inherit; width: 100%; max-width: 460px; }
+input[type="file"] { border: none; background: none; padding: 4px 0; font-size: 13px; }
+input.mini { max-width: 120px; }
+.row { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; }
+.row .field { flex: 1; min-width: 180px; }
+.tab { background: #0b1220; color: var(--muted); border: 1px solid var(--line); border-radius: 8px; padding: 7px 14px; cursor: pointer; font: inherit; font-size: 13px; }
+.tab.done { background: #0e2a1c; color: var(--text); border-color: #2f9e6b; }
+.tab.on { color: var(--text); border-color: var(--accent); }
+button.primary { background: var(--accent); color: #052e40; font-weight: 600; border: none; border-radius: 8px; padding: 10px 18px; cursor: pointer; font: inherit; margin-top: 12px; }
+button.primary:disabled { opacity: .5; cursor: default; }
+.hint { color: var(--muted); font-size: 12px; display: block; margin-top: 4px; }
+
+/* Interactive mirror of the burned-in HUD (no slabs — footage stays visible). Both surfaces draw in
+   the same 1920x1080 design space, so sizing by % of the video element == identical frame fractions:
+   cards = 780/1920 wide at top-left; panel = exactly the bottom-right QUADRANT (50% x 50%). */
+/* the FULL footage player uses the whole content width (highlight clips stay capped at 640) */
+.gps-wrap { position: relative; margin-top: 8px; }
+.gps-wrap video { width: 100%; max-width: none; border-radius: 8px; display: block; background: #000; }
+.hudcards { position: absolute; left: 0; top: 2.222%; width: 100%; pointer-events: none; } /* full-width top band */
+.hud3d { position: absolute; right: 0; bottom: 0; width: 50%; height: auto; pointer-events: none; line-height: 0; }
+.hud3d-drag { position: absolute; right: 0; bottom: 0; width: 50%; aspect-ratio: 16 / 9; cursor: grab; touch-action: none; } /* same quadrant as the panel — drag to steer */
+.hud3d-drag:active { cursor: grabbing; }
+.viewbtns { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 4px; z-index: 2; } /* view presets stacked vertically on the right — clear of the progress bar AND the corner compass rose */
+.viewbtns button { background: rgba(15, 23, 42, .72); color: var(--muted); border: 1px solid var(--line); border-radius: 8px; padding: 4px 9px; font: inherit; font-size: 12px; cursor: pointer; }
+.viewbtns button.on { color: var(--text); border-color: var(--accent); background: rgba(56, 189, 248, .16); }
+.off-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.off-row label { display: flex; flex-direction: column; gap: 3px; color: var(--muted); font-size: 11px; }
+.settings { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; margin-top: 8px; }
+.settings .field { flex: 1; min-width: 150px; }
+.stepper { display: flex; gap: 6px; align-items: center; }
+.stepper input { max-width: 130px; }
+.stepper button { background: #0b1220; color: var(--text); border: 1px solid var(--line); border-radius: 8px; width: 40px; height: 38px; font-size: 16px; cursor: pointer; }
+.stepper button:hover { border-color: var(--accent); }
+/* SVG HUD labels/values: same shadowed-text look as the burned-in HUD, in design-space px (the svg scales). */
+/* Outline + shadow so text pops over ANY footage (bright sky included) — mirrors the burned _text stroke. */
+.hudcards text { paint-order: stroke fill; stroke: rgba(8, 12, 20, .5); stroke-width: 0.8px; }
+.hudlbl { font-family: Menlo, ui-monospace, monospace; font-size: 20px; fill: #cbd5e1; text-shadow: 0 1px 4px rgba(0, 0, 0, .7), 0 2px 8px rgba(0, 0, 0, .3); }
+.hudchip { font-family: Menlo, ui-monospace, monospace; font-size: 20px; fill: #f97316; fill-opacity: .95; text-shadow: 0 1px 4px rgba(0, 0, 0, .7), 0 2px 8px rgba(0, 0, 0, .3); } /* group tag (GPS / MOTION) */
+.hudval { font-family: Menlo, ui-monospace, monospace; font-size: 40px; fill: #fff; fill-opacity: .96; text-shadow: 0 1px 4px rgba(0, 0, 0, .7), 0 2px 8px rgba(0, 0, 0, .3); }
+.hudrwy { font-size: 9px; } /* runway designators — small so parallel pairs stay readable */
