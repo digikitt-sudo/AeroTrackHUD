@@ -1,0 +1,47 @@
+"""Per-run config.json handling — the single source of truth both CLI and web read.
+
+The whole product is: align the pilot's GPS track log to the footage clock, float the HUD live over
+the full footage in the browser, and (once the alignment is confirmed) burn it into takeoff/landing/
+cruise highlights. What a run needs from the PILOT is only the camera-clock offset (None = auto-align
+it yourself; persisting one unlocks burning) plus the trail windows + zoom — nothing else. Field
+elevation is NOT configured anymore: the same cached OurAirports lookup that supplies runway geometry
+(field.json) carries the airport elevation, so AGL grounds itself with zero pilot input.
+"""
+
+import dataclasses
+import json
+import os
+
+from .jsonio import write_json
+
+
+@dataclasses.dataclass
+class RunConfig:
+    """Per-run configuration, persisted as <run_dir>/config.json."""
+
+    gps_offset_s: float | None = (
+        None  # camera clock error vs true (GPS) time, seconds; POSITIVE when the camera's clock ran FAST.
+        # None = not set by the pilot -> the pipeline AUTO-ALIGNS (cross-correlating footage motion energy
+        # against ground speed over a wide lag search) and discloses its estimate + confidence. The web app
+        # re-aligns LIVE from raw_t + any new estimate; Apply persists the final value here and re-analyzes.
+    )
+    tail_s: float = 180.0  # seconds of flown track the HUD keeps BEHIND the marker (pilot-adjustable, live)
+    head_s: float = 60.0   # seconds of future path the HUD shows AHEAD of the marker (pilot-adjustable, live)
+    zoom: float = 1.0      # panel view scale multiplier on BOTH px/m scales (cross-track + altitude);
+                           # 1.0 = design default; pilot-adjustable, live in the browser like the rest
+
+
+def save_run_config(run_dir: str, cfg: RunConfig) -> str:
+    return write_json(os.path.join(run_dir, "config.json"), dataclasses.asdict(cfg))
+
+
+def load_run_config(run_dir: str) -> RunConfig:
+    """Load <run_dir>/config.json; fall back to defaults when absent. Unknown keys (older configs)
+    are ignored on purpose — a run recorded under an earlier schema still loads."""
+    path = os.path.join(run_dir, "config.json")
+    if not os.path.exists(path):
+        return RunConfig()
+    with open(path, encoding="utf-8") as fh:
+        data = json.load(fh)
+    fields = {f.name for f in dataclasses.fields(RunConfig)}
+    return RunConfig(**{k: v for k, v in data.items() if k in fields})

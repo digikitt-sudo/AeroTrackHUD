@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+*.egg-info/
+.pytest_cache/
+
+# Machine-local config (aerotrackhud.example.json is the tracked template)
+aerotrackhud.json
+
+# Footage / generated run artifacts — never committed
+data/runs/
+data/uploads/
+*.mp4
+*.mov
+*.jpg
+*.jpeg
+*.wav
+.DS_Store
+
+# Frontend build outputs / deps (source lives in web/src)
+web/node_modules/
+web/dist/

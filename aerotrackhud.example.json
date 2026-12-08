@@ -1,0 +1,5 @@
+{
+  "media_dir": "/absolute/path/to/your/flight-clips",
+  "host": "0.0.0.0",
+  "port": 8000
+}
