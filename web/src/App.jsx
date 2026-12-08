@@ -137,11 +137,11 @@ const TAIL_S = 180, HEAD_S = 60, STALE_S = 5 // DEFAULT flown-track / future-pat
 
 // The airplane glyph is a LOW-POLY 3D MODEL in BODY coordinates (x right, y forward, z up; px): a real
 // light-aircraft scan mesh quadric-decimated to these 260 triangles over 132 shared verts at half the old
-// footprint. sceneAt rotates
-// every vertex AND face normal by the instant's roll/pitch into world axes (body axes built from HEADING
-// alone, so dragging spins the airplane exactly like the world it rides in), culls faces pointing away from
-// the camera, shades each visible face by how much it points UP (top bright orange, belly dark) and draws
-// far-to-near.
+// footprint. sceneAt rotates every vertex AND face normal by the instant's roll/pitch into world axes (body
+// axes built from HEADING alone, so dragging spins the airplane exactly like the world it rides in), culls
+// faces pointing away from the camera, shades each visible face by how much it points UP (top bright orange,
+// belly dark) and draws far-to-near. The icon stays ISOTROPIC: body-up maps at plain cross-track weight
+// (k=1×lift), NOT the ×3 altitude exaggeration world points get — that is what made it read tall.
 function planeModel() { // identical construction to overlay._plane_model — same verts, faces, normals
   const verts = [
     [0.76, -5.61, 0.405], [0.465, 5.1, 1.01], [3.21, -5.25, 0.22], [-0.67, -6.32, 0.565],
@@ -228,7 +228,6 @@ function planeModel() { // identical construction to overlay._plane_model — sa
   return { verts, faces, norms }
 }
 const PLANE = planeModel()
-const PLANE_LIFT = AS_GND / S_GND // vertical lift ratio the model's up component carries (mirrors overlay._PLANE_LIFT)
 
 // Binary searches over w.ts (ascending fix times) — mirror Python's bisect_left / bisect_right exactly.
 function lowerBound(ts, t) { let lo = 0, hi = ts.length; while (lo < hi) { const m = (lo + hi) >> 1; if (ts[m] < t) lo = m + 1; else hi = m } return lo } // first idx with ts[idx] >= t
@@ -420,7 +419,8 @@ function sceneAt(w, t, tailS = TAIL_S, headS = HEAD_S, cam = null, zoom = 1) {
   const f3e = sh * ct, f3n = ch * ct, f3u = st                                       // nose axis in (E, N, up)
   const l3e = ch * cf + sh * st * sf, l3n = -sh * cf + ch * st * sf, l3u = -ct * sf  // right-wing axis
   const u3e = l3n * f3u - l3u * f3n, u3n = l3u * f3e - l3e * f3u, u3u = l3e * f3n - l3n * f3e // body-up axis
-  const k = PLANE_LIFT * lift                              // vertical exaggeration the model inherits
+  const k = lift // isotropic icon: body-up maps at plain cross-track weight (×lift for the live camera's
+  // depression), NOT the ×3 altitude exaggeration world points get — that is what made the glyph read tall
   const nmag = Math.hypot(k, tilt_i)
   const vce = -k * sb / nmag, vcn = -k * cb / nmag, vcw = tilt_i / nmag // unit toward camera (back + up)
   const die = k * sb / nmag, din = k * cb / nmag, diu = -tilt_i / nmag  // into screen — painter sort runs on this

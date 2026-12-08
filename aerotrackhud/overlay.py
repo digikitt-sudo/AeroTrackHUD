@@ -114,9 +114,9 @@ _DASH_HEAD = (5.0 / _S_GND, 4.0 / _S_GND)    # (on, gap) meters of flown path �
 # to a ~14.5 px footprint (aspect kept). _scene_at rotates every vertex AND face normal by this instant's
 # roll/pitch into world axes, culls faces pointing away from the camera, shades each visible face by how
 # much it points UP (top bright orange, belly/side dark) and draws far-to-near — real volume with honest
-# shading instead of a flat decal. Vertical offsets carry the same altitude exaggeration as everything
-# else — the ratio between the two scales, constant by design.
-_PLANE_LIFT = _AS_GND / _S_GND
+# shading instead of a flat decal. The icon stays ISOTROPIC in body coords: its up axis maps at plain
+# cross-track weight (k=1), NOT the ×3 altitude exaggeration world points get — that exaggeration is what
+# made it read tall.
 
 
 def _plane_model():
@@ -413,7 +413,8 @@ def _scene_at(w, t, tail_s=_TAIL_S, head_s=_HEAD_S, zoom=1.0):
     f3e, f3n, f3u = sb * ct, cb * ct, st                                       # nose axis in (E, N, up)
     l3e, l3n, l3u = cb * cf + sb * st * sf, -sb * cf + cb * st * sf, -ct * sf  # right-wing axis
     u3e, u3n, u3u = l3n * f3u - l3u * f3n, l3u * f3e - l3e * f3u, l3e * f3n - l3n * f3e  # body-up axis
-    k = _PLANE_LIFT                                   # vertical exaggeration the model inherits
+    k = 1.0  # isotropic icon: the model's own up axis maps at plain cross-track weight, NOT the ×3
+             # altitude exaggeration world points get (that exaggeration is what made the glyph read tall)
     nmag = math.hypot(k, tilt_i)
     vce, vcn, vcw = -k * sb / nmag, -k * cb / nmag, tilt_i / nmag  # unit toward camera (back + up)
     die, din, diu = k * sb / nmag, k * cb / nmag, -tilt_i / nmag   # into screen — painter sort runs on this
