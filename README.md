@@ -9,7 +9,6 @@ confirm the alignment it burns the SAME HUD into deterministic takeoff / landing
 ## Screenshots
 
 ![Live HUD over footage](docs/screenshot-live-hud.png)
-![Burned highlight clip](docs/screenshot-highlight-clip.png)
 
 ## How it works
 
