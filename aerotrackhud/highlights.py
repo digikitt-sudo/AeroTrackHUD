@@ -8,7 +8,8 @@ Every clip is cut where the DATA says a phase happened:
   hold-short  a genuine STOP immediately before a takeoff roll (never invented — if the pilot never
               stopped before liftoff, e.g. continuous touch-and-gos, there is no hold-short clip);
   takeoff     Schmitt surface flag flips to airborne (first liftoff of the session);
-  landing     that flag flips back to surface (last touchdown of the session);
+  landing     that flag flips back to surface (last touchdown of the session) — and the window runs
+              through the rollout until the aircraft is FULLY STOPPED on the ground;
   slip-to-land a sustained very-high descent rate right before a touchdown — a forward slip;
   cruise      an airborne stretch holding roughly constant height long enough (never exists in pure
               pattern work, and this detector says so instead of inventing one).
@@ -32,7 +33,6 @@ from .jsonio import write_json
 _TAKEOFF_BEFORE_S = 20.0   # a little rollout before liftoff is part of the takeoff
 _TAKEOFF_AFTER_S = 45.0    # climb-out through pattern altitude
 _LAND_BEFORE_S = 60.0      # downwind/base entry into the approach is part of the landing
-_LAND_AFTER_S = 15.0       # a beat after touchdown (rollout)
 _CRUISE_MIN_S = 90.0       # airborne + level for at least this long to count as cruise
 _CRUISE_BAND_FT = 75.0     # max |altitude - mean| over the stretch to call it "level"
 _CRUISE_CAP_S = 180.0      # never dump a 20-minute leg whole into a highlight
@@ -136,9 +136,13 @@ def detect(points):
         })
     if touchdowns:
         i = touchdowns[-1]
+        # The landing clip owns the WHOLE rollout: it ends where the aircraft is fully stopped on the
+        # ground (or the recording does) — not a fixed beat after touchdown.
+        j = next((k for k in range(i, len(points)) if gs[k] < _STOP_KT), len(points) - 1)
         items.append({
-            "kind": "landing", "start": clamp(ts[i] - _LAND_BEFORE_S), "end": clamp(ts[i] + _LAND_AFTER_S),
-            "label": f"Landing (touchdown at {ts[i]:.0f}s; circuit {len(touchdowns)} of {n_circuits})",
+            "kind": "landing", "start": clamp(ts[i] - _LAND_BEFORE_S), "end": clamp(ts[j]),
+            "label": (f"Landing (touchdown at {ts[i]:.0f}s; rolled out to a full stop by {ts[j]:.0f}s; "
+                      f"circuit {len(touchdowns)} of {n_circuits})"),
         })
 
     # ---- slip-to-land: sustained very-high descent right before a touchdown. -------------------

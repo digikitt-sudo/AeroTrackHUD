@@ -688,8 +688,11 @@ def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out
 
 
 def render_clips(run_dir: str) -> list:
-    """Burn every detected highlight window into <run_dir>/highlights/*.mp4 (called only AFTER the
-    pilot confirmed the clock alignment); updates highlights.json entries with run-relative clips."""
+    """Burn highlight windows into <run_dir>/highlights/*.mp4 (called only AFTER the pilot confirmed
+    the clock alignment); updates highlights.json entries with run-relative clips. INCREMENTAL: a clip
+    is re-rendered ONLY when its window changed since it was burned (item["burned"] records the exact
+    window the current file shows) — nudging one window never re-renders the others, and a full pass
+    over unchanged windows costs nothing."""
     gdoc = load_gps(run_dir)
     if not gdoc:
         raise ValueError("render_clips requires a gps_track.json (run the gps stage first)")
@@ -708,12 +711,15 @@ def render_clips(run_dir: str) -> list:
 
     out_dir = os.path.join(run_dir, "highlights")
     os.makedirs(out_dir, exist_ok=True)
-    for stale in os.listdir(out_dir):  # clear previous pass's clips
-        if stale.endswith(".mp4"):
-            os.remove(os.path.join(out_dir, stale))
 
     for item in items:
         start, end = float(item["start"]), float(item["end"])
+        prev = item.get("clip")
+        prev_abs = os.path.normpath(os.path.join(run_dir, prev)) if prev else None
+        b = item.get("burned")
+        if (prev_abs and os.path.exists(prev_abs) and b
+                and abs(float(b[0]) - start) < 1e-9 and abs(float(b[1]) - end) < 1e-9):
+            continue  # window unchanged since this clip was burned — existing file stands untouched
         parts = []
         tmp = tempfile.mkdtemp(prefix="thud_clip_")
         try:
@@ -727,7 +733,7 @@ def render_clips(run_dir: str) -> list:
                 parts.append(part)
             if not parts:
                 continue
-            final = os.path.join(out_dir, f"{item['kind']}_{int(start)}s-{int(end)}s.mp4")
+            final = os.path.normpath(os.path.join(out_dir, f"{item['kind']}_{int(start)}s-{int(end)}s.mp4"))
             if len(parts) == 1:
                 os.replace(parts[0], final)
             else:  # window spans a segment split — re-concat seamlessly (identical encode params)
@@ -743,6 +749,15 @@ def render_clips(run_dir: str) -> list:
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
         item["clip"] = os.path.relpath(final, run_dir)
+        item["burned"] = [start, end]  # what the file on disk now shows
+        if prev_abs and prev_abs != final and os.path.exists(prev_abs):
+            os.remove(prev_abs)  # the old window's clip is gone
+
+    keep = {os.path.normpath(os.path.join(run_dir, it["clip"])) for it in items if it.get("clip")}
+    for f in os.listdir(out_dir):  # sweep clips whose window was removed since the last pass
+        p = os.path.normpath(os.path.join(out_dir, f))
+        if f.endswith(".mp4") and p not in keep:
+            os.remove(p)
 
     write_json(hpath, data)
     return items

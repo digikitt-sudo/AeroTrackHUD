@@ -74,7 +74,7 @@ def run_pipeline(run_dir: str, on_stage=None) -> dict:
         from . import overlay as overlay_mod
 
         burned = overlay_mod.render_clips(run_dir)
-        print(f"Highlights: {len(burned)} clip(s) burned with the HUD -> {run_dir}/highlights/")
+        print(f"Highlights: {len(burned)} window(s); only changed ones re-burned -> {run_dir}/highlights/")
     else:
         for it in items:
             print(f"[highlights] detected {it['kind']} at {it['start']:.0f}s–{it['end']:.0f}s — not cut yet: "
