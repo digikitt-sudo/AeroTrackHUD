@@ -399,6 +399,8 @@ async def api_settings(name: str, request: Request):
 @app.post("/api/runs/{name}/highlights")
 async def api_highlights(name: str, request: Request):
     """Replace the run's highlight windows (pilot-owned list) and re-run so they get burned.
+    Windows whose [start,end] is unchanged keep their existing clip file — only changed windows are
+    re-burned on the next pass.
 
     Body: {"items": [{kind, label, start, end}, ...]} in stitched-timeline seconds. Detection only
     seeds this list while the clock offset stays put; after that every edit or custom window here is
@@ -409,7 +411,8 @@ async def api_highlights(name: str, request: Request):
     raw = body.get("items")
     if not isinstance(raw, list):
         raise HTTPException(status_code=400, detail="items must be a list of {kind,label,start,end}")
-    items = []
+    old_items = ((_load_json(os.path.join(run_dir, "highlights.json")) or {}).get("items")) or []
+    taken, items = set(), []
     for it in raw:
         kind = str((it or {}).get("kind") or "")
         try:
@@ -418,7 +421,16 @@ async def api_highlights(name: str, request: Request):
             raise HTTPException(status_code=400, detail=f"window {kind!r} needs numeric start/end")
         if not re.fullmatch(r"[a-z-]{1,20}", kind) or end <= start:
             raise HTTPException(status_code=400, detail=f"bad window (kind={kind!r}, start={start}, end={end})")
-        items.append({"kind": kind, "label": str(it.get("label") or kind), "start": start, "end": end})
+        new_it = {"kind": kind, "label": str(it.get("label") or kind), "start": start, "end": end}
+        for oi in old_items:  # unchanged window -> carry its burned state so re-run skips it (incremental)
+            if id(oi) in taken or not oi.get("clip"):
+                continue
+            if str(oi.get("kind")) == kind and float(oi["start"]) == start and float(oi["end"]) == end:
+                new_it["clip"] = oi["clip"]
+                new_it["burned"] = [start, end]
+                taken.add(id(oi))
+                break
+        items.append(new_it)
     cfg = load_run_config(run_dir)  # stamp the alignment these windows belong to (same rule as detection)
     write_json(os.path.join(run_dir, "highlights.json"), {"aligned_at": cfg.gps_offset_s, "items": items})
     job_manager.enqueue(run_dir)
