@@ -331,15 +331,16 @@ def merge(fix_lists):
 
 # ------------------------------------------------------- auto clock alignment ----
 
-def _motion_series(video_path, width, height):
+def _motion_series(video_path, width, height, max_s=None):
     """Decode a source at _MOTION_FPS into tiny grayscale frames and return (local_ts, energy)
     pairs, where energy = mean absolute pixel change vs the previous sampled frame. Parked camera +
     still scene -> near-zero; taxi/rollout/cruise motion -> high. This is the footage-side signal
-    the ground-speed log gets cross-correlated against."""
+    the ground-speed log gets cross-correlated against. max_s caps the decode window (used by the
+    raw-master pairing measurement, which only needs enough overlap to find a peak)."""
     w = 160
     h = max(2, int(round(height * (w / width) / 2)) * 2)
     proc = subprocess.Popen(
-        ["ffmpeg", "-v", "error", "-i", video_path,
+        ["ffmpeg", "-v", "error", *(["-t", str(max_s)] if max_s else []), "-i", video_path,
          "-vf", f"fps={_MOTION_FPS},scale={w}:{h}", "-pix_fmt", "gray",
          "-f", "rawvideo", "-"],
         stdout=subprocess.PIPE,
@@ -624,7 +625,11 @@ def channels(points):
     for i, p in enumerate(pts):
         # t = placement under the CURRENT clock estimate; raw_t = same placement at zero error. The
         # web HUD applies any live offset as raw_t + offset so alignment fine-tuning needs no re-run.
-        rec = {"t": p["t_global"], "raw_t": p.get("raw_t", p["t_global"]), "lat": p["lat"], "lon": p["lon"]}
+        # surf (ground/air Schmitt flag) rides along so the camera-IMU stage (attitude.py) can force its own
+        # surface readings to exactly 0°/0°/+1.0 G on the SAME rule, and both mirrors can blank altitude-lift
+        # logic identically. It is a restatement of what already gated this fix above — never new information.
+        rec = {"t": p["t_global"], "raw_t": p.get("raw_t", p["t_global"]), "lat": p["lat"], "lon": p["lon"],
+               "surf": bool(surf[i])}
         if p.get("ele_ft") is not None:
             rec["ele_ft"] = p["ele_ft"]
             gf = p.get("ground_ft")
@@ -718,9 +723,13 @@ def process_run(run_dir):
 
     merged = merge(fix_lists)
 
+    # Fixes place onto the PLAYED timeline — MAIN segments only. Raw .insv masters are a parallel capture and
+    # never contribute to placement (camera.py places their IMU on this same axis by measurement instead).
+    main_sources = [s for s in manifest.get("sources", []) if s.get("kind", "main") != "raw"]
+
     persisted = cfg.get("gps_offset_s")
     if persisted is None:
-        shift, r, n = auto_align(merged, manifest["sources"])
+        shift, r, n = auto_align(merged, main_sources)
         if shift is None:
             print(f"[gps] AUTO-ALIGN inconclusive (peak correlation {r:.2f} over {n}s scored) — using 0 s; fine-tune manually in the web app")
             shift, basis = 0.0, f"auto-align inconclusive (peak r={r:.2f}) — defaulted to 0 s, adjust manually"
@@ -731,8 +740,26 @@ def process_run(run_dir):
     else:
         shift, basis, auto = float(persisted), "persisted in config.json — accepted estimate from auto-alignment or pilot fine-tune", False
 
-    aligned, before, after = align(merged, manifest.get("sources", []), shift)
+    aligned, before, after = align(merged, main_sources, shift)
     points, cal, cal_notes = channels(aligned)
+
+    # ---- Camera-IMU (raw .insv masters): MEASURED bank/pitch/g on the content axis, gated per fit. Runs --
+    #      AFTER channels() so it can reuse each fix's resolved course/speed/surface state; when its gates pass
+    #      these measured channels REPLACE the track-derived ones (the pilot chose "camera IMU replaces"). --
+    camera = None
+    if any(s.get("kind") == "raw" for s in manifest.get("sources", [])):
+        from . import camera as cam_mod
+        from . import attitude
+        placed = cam_mod.ensure_telemetry(run_dir, manifest)
+        flat = [smp for grp in placed if grp.get("placed") for smp in grp["samples"]]
+        if flat:
+            cam_doc, omit = attitude.derive(flat, points)
+            if cam_doc is None:
+                cal_notes.append(f"[camera-imu] {omit['omitted']} — BANK/PITCH/G stay derived from the track")
+            else:
+                camera = {"samples": cam_doc["samples"], "meta": cam_doc["meta"]}
+                print(f"[camera] measured attitude on {len(cam_doc['samples'])} content-axis samples "
+                      f"(turn-rate r={cam_doc['meta']['gate_r_turn_rate']}, pitch r={cam_doc['meta']['gate_r_pitch']})")
     for m in metas:  # disclose each log's per-channel offsets (None = channel omitted for that file)
         c = cal.get(m["file"], {})
         m["bank_offset_deg"] = c.get("bank")
@@ -755,6 +782,8 @@ def process_run(run_dir):
         "coverage": {"first_t": points[0]["t"], "last_t": points[-1]["t"], "dropped_before_start": before, "dropped_after_end": after},
         "points": points,
     }
+    if camera:  # measured attitude series (content-axis) — both mirrors read it at the playhead when present
+        doc["camera"] = camera
     out_path = os.path.join(run_dir, "gps_track.json")
     write_json(out_path, doc)
     print(f"[gps] {len(points)} aligned fixes (clock shift {shift:+.1f}s; {before} before recording start, {after} after footage end dropped) -> {out_path}")

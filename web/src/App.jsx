@@ -24,7 +24,7 @@ function fmtBytes(b) {
 
 // Run-name suggestion: when every picked clip lives in the SAME folder (folder = analysis unit) that's
 // the run name; otherwise fall back to the first file — drop extension + trailing clip number
-// ("VID_20261106_155701_001.mp4" -> "VID_20261106_155701"). Spaces -> "_".
+// ("VID_20240101_120000_001.mp4" -> "VID_20240101_120000"). Spaces -> "_".
 function suggestName(paths, root) {
   if (!paths.length) return ''
   const dirs = new Set(paths.map((p) => p.slice(0, p.lastIndexOf('/'))))
@@ -255,6 +255,21 @@ function dashSegs(pts, sv, onM, gapM) {
   return segs
 }
 
+// Camera-measured channel at content time t: linear interpolation on that channel's (already-smoothed,
+// 10 Hz) series — interpolating to frame rate fabricates nothing. null before/after its coverage, and for
+// the whole channel when this run carries no camera series. Glued to FOOTAGE content, NEVER slid by the live
+// clock belief: fix-derived channels slide with off; these coincide with them exactly when off is the truth.
+function camVal(w, ch, t) {
+  const rows = w.cam && w.cam[ch]
+  if (!rows) return null
+  const [ts, vs] = rows
+  if (t < ts[0] || t > ts[ts.length - 1]) return null
+  const i = upperBound(ts, t) // count of cam samples at or before t (>= 1 since t >= ts[0])
+  if (i >= ts.length) return Number(vs[vs.length - 1])
+  const f = ts[i] > ts[i - 1] ? (t - ts[i - 1]) / (ts[i] - ts[i - 1]) : 0
+  return Number(vs[i - 1]) + (Number(vs[i]) - Number(vs[i - 1])) * f
+}
+
 // THE geometry smoothing rule — identical in both mirrors: linearly interpolate the surrounding raw
 // fixes' POSITION and HEIGHT at time t (bearing on the shortest arc); HOLD a's values when there is no
 // next fix or the gap exceeds STALE_S; null before coverage or once the last fix ages past STALE_S. Only
@@ -410,10 +425,11 @@ function sceneAt(w, t, tailS = TAIL_S, headS = HEAD_S, cam = null, zoom = 1) {
   // instant's pitch/roll into world axes (body axes from HEADING alone — NOT the rotated view basis — so
   // dragging spins the airplane exactly like the world it rides in). Faces pointing away from the camera
   // are culled; each visible one is shaded by how much it points UP and drawn far-to-near. Attitude:
-  // MEASURED bank/pitch where calibrated, else the track-derived pair (feeds ONLY this glyph, never cells).
+  // camera-measured channels REPLACE both styles when present; else MEASURED bank/pitch where calibrated,
+  // else the track-derived pair (feeds ONLY this glyph, never cells).
   const hb = (Number(r.brg) * Math.PI) / 180, sh = Math.sin(hb), ch = Math.cos(hb)
-  const bv = r.bank_deg != null ? Number(r.bank_deg) : r.turn_bank_deg != null ? Number(r.turn_bank_deg) : null
-  const pv = r.pitch_deg != null ? Number(r.pitch_deg) : r.path_angle_deg != null ? Number(r.path_angle_deg) : null
+  const bv = w.cam ? camVal(w, 'bank', t) : r.bank_deg != null ? Number(r.bank_deg) : r.turn_bank_deg != null ? Number(r.turn_bank_deg) : null
+  const pv = w.cam ? camVal(w, 'pitch', t) : r.pitch_deg != null ? Number(r.pitch_deg) : r.path_angle_deg != null ? Number(r.path_angle_deg) : null
   const th = pv != null ? (pv * Math.PI) / 180 : 0, ph = bv != null ? (bv * Math.PI) / 180 : 0
   const ct = Math.cos(th), st = Math.sin(th), cf = Math.cos(ph), sf = Math.sin(ph)
   const f3e = sh * ct, f3n = ch * ct, f3u = st                                       // nose axis in (E, N, up)
@@ -479,7 +495,14 @@ function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview,
   // LIVE clock alignment: display time of each fix = raw_t + current estimate — no re-analysis needed.
   const baked = gps.clock?.offset_s ?? 0
   const pts = useMemo(() => (gps.points || []).map((p) => ({ ...p, t: (p.raw_t ?? p.t - baked) + off })), [gps, off, baked])
-  const w = useMemo(() => worldFrame(pts, field), [pts])
+  // Camera-measured attitude rides on the CONTENT axis — deliberately NOT re-placed by the live offset.
+  const cam3 = useMemo(() => {
+    const cs = gps.camera && gps.camera.samples
+    if (!cs || !cs.length) return null
+    const f = (j) => { const t2 = [], v2 = []; for (const r of cs) if (r[j] != null) { t2.push(Number(r[0])); v2.push(Number(r[j])) } return [t2, v2] }
+    return { bank: f(1), pitch: f(2), g: f(3) }
+  }, [gps])
+  const w = useMemo(() => { const ww = worldFrame(pts, field); if (ww && cam3) ww.cam = cam3; return ww }, [pts, cam3])
   const [tNow, setTNow] = useState(null) // playhead time driving the interpolated HUD (null until first tick)
   // Camera steering (LIVE ONLY — burned clips always use the default dynamic chase view):
   // rot spins the whole world around the marker; dep fixes the camera depression in degrees.
@@ -541,7 +564,16 @@ function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview,
   if (!w) return null
   // Cards read the last RAW fix at/before the playhead — held measurements, never interpolated numbers.
   const fi = tNow == null ? -1 : upperBound(w.ts, tNow) - 1
-  const pos = fi >= 0 && tNow - w.ts[fi] <= STALE_S ? w.pts[fi] : null // (null -> blank cells)
+  const held = fi >= 0 && tNow - w.ts[fi] <= STALE_S ? w.pts[fi] : null // (null -> blank cells)
+  let pos = held
+  if (w.cam && tNow != null) { // camera trio replaces whatever the fix carried (same cells, same rule);
+    const m = { ...(held || {}) } // with cam a card still renders when fixes went stale — different sensor!
+    for (const [key, ch] of [['bank_deg', 'bank'], ['pitch_deg', 'pitch'], ['g_load', 'g']]) {
+      const v = camVal(w, ch, tNow)
+      if (v != null) m[key] = v
+    }
+    pos = m
+  }
   const nr = sc && sc.north
   // Compass rose geometry — panel corner == video frame's bottom-right corner (needle spins with world).
   let rose = null
@@ -862,12 +894,12 @@ function NewRun({ created, back }) {
         const paths = [...selected].sort((a, b) => a.split('/').pop().localeCompare(b.split('/').pop()))
         await postJSON('/api/runs', { name: runName, paths })
       } else {
-        let uid = null
-        for (const f of files) uid = await uploadFileResumably(f, (name, frac) => setProgress({ [name]: frac }))
-        const res = await fetch(`/api/uploads/${uid}/complete`, {
+        const uids = []
+        for (const f of files) uids.push(await uploadFileResumably(f, (name, frac) => setProgress((p) => ({ ...p, [name]: frac }))))
+        const res = await fetch(`/api/uploads/${uids[uids.length - 1]}/complete`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ run_name: runName }),
+          body: JSON.stringify({ run_name: runName, upload_ids: uids }),
         })
         if (!res.ok) throw new Error(`${res.status} ${await res.text()}`)
       }
@@ -893,12 +925,12 @@ function NewRun({ created, back }) {
       </label>
 
       <p className="hint" style={{ margin: '4px 0' }}>
-        One folder = one analysis: a folder's clips get stitched into one timeline and its ForeFlight track logs are imported automatically — nothing else to configure. The nearest airport's real runways AND its elevation are looked up and cached (that elevation grounds AGL), the camera-clock error is auto-aligned (motion ↔ ground speed), and you fine-tune live in the browser. Applying a final offset burns the takeoff/landing/cruise highlights with the same HUD.
+        One folder = one analysis: a folder's clips get stitched into one timeline (raw .insv masters ride along as parallel capture — their IMU becomes measured BANK/PITCH/G) and its ForeFlight track logs are imported automatically — nothing else to configure. The nearest airport's real runways AND its elevation are looked up and cached (that elevation grounds AGL), the camera-clock error is auto-aligned (motion ↔ ground speed), and you fine-tune live in the browser. Applying a final offset burns the takeoff/landing/cruise highlights with the same HUD.
       </p>
 
       <div className="row">
         <button type="button" className={`tab ${mode === 'library' ? 'on' : ''}`} onClick={() => setMode('library')}>Media library</button>
-        <button type="button" className={`tab ${mode === 'upload' ? 'on' : ''}`} onClick={() => setMode('upload')}>Upload file</button>
+        <button type="button" className={`tab ${mode === 'upload' ? 'on' : ''}`} onClick={() => setMode('upload')}>Upload files</button>
       </div>
 
       {mode === 'library' && (
@@ -940,7 +972,7 @@ function NewRun({ created, back }) {
       )}
       {mode === 'upload' && (
         <>
-          <input type="file" multiple accept=".mp4" onChange={(e) => setFiles([...e.target.files])} />
+          <input type="file" multiple accept=".mp4,.insv,track*.csv" onChange={(e) => setFiles([...e.target.files])} />
           {Object.entries(progress).map(([n, f]) => (
             <div key={n} className="hint">{n}: {Math.round(f * 100)}%</div>
           ))}

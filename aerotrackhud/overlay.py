@@ -276,6 +276,26 @@ def _world(points, field):
             "anchor": anchor, "airport": ap, "lat0": lat0, "lon0": lon0, "kx": kx, "anchored": anchored}
 
 
+def _cam_val(w, ch, t):
+    """Camera-measured channel at content time t: linear interpolation on that channel's (already-smoothed,
+    10 Hz) series — interpolating to canvas fps fabrices nothing. None before/after its coverage, and None
+    for the whole channel when this run carries no camera series. Glued to FOOTAGE content, never slid by the
+    clock belief: it coincides with the fix-derived channels exactly when the applied offset is the true one."""
+    rows = (w.get("cam") or {}).get(ch)
+    if not rows:
+        return None
+    ts, vs = rows
+    if t < ts[0] or t > ts[-1]:
+        return None
+    i = bisect.bisect_right(ts, t)
+    if i == 0:
+        return float(vs[0])
+    if i >= len(ts):
+        return float(vs[-1])
+    f = (t - ts[i - 1]) / (ts[i] - ts[i - 1]) if ts[i] > ts[i - 1] else 0.0
+    return float(vs[i - 1]) + (float(vs[i]) - float(vs[i - 1])) * f
+
+
 def _fix_at(w, t):
     """THE geometry smoothing rule — identical in both mirrors: linearly interpolate the surrounding raw
     fixes' POSITION and HEIGHT at time t (bearing on the shortest arc); HOLD a's values when there is no
@@ -398,15 +418,20 @@ def _scene_at(w, t, tail_s=_TAIL_S, head_s=_HEAD_S, zoom=1.0):
 
     # The airplane glyph — a LOW-POLY 3D MODEL: every body-coordinate vertex AND face normal rotated by this
     # instant's pitch/roll into world axes (MEASURED bank/pitch where calibrated; else the track-derived pair,
-    # which feeds ONLY this glyph and never a card cell). Faces pointing away from the camera are culled;
-    # each visible one is shaded by how much it points UP (top bright orange, belly/side dark) and drawn
-    # far-to-near. Wings-level with no attitude data = a clean top-lit model, nose along the flight path.
-    bv = r.get("bank_deg")
-    if bv is None:
-        bv = r.get("turn_bank_deg")
-    pv = r.get("pitch_deg")
-    if pv is None:
-        pv = r.get("path_angle_deg")
+    # which feeds ONLY this glyph and never a card cell). When this run carries camera-IMU channels they REPLACE
+    # both per-fix styles — same positive-right/nose-up convention, read at the playhead on the content axis.
+    # Faces pointing away from the camera are culled; each visible one is shaded by how much it points UP (top
+    # bright orange, belly/side dark) and drawn far-to-near. Wings-level with no attitude data = a clean
+    # top-lit model, nose along the flight path.
+    if w.get("cam"):
+        bv, pv = _cam_val(w, "bank", t), _cam_val(w, "pitch", t)
+    else:
+        bv = r.get("bank_deg")
+        if bv is None:
+            bv = r.get("turn_bank_deg")
+        pv = r.get("pitch_deg")
+        if pv is None:
+            pv = r.get("path_angle_deg")
     th = math.radians(float(pv)) if pv is not None else 0.0
     ph = math.radians(float(bv)) if bv is not None else 0.0
     ct, st = math.cos(th), math.sin(th)
@@ -519,14 +544,15 @@ def _draw_card(pos, t_global, font_v, font_l, s):
 
     card = Image.new("RGBA", (round(_CARD_W * s), round(_CARD_H * s)), (0, 0, 0, 0))
     dc = ImageDraw.Draw(card)
+    pos = pos or {}  # a dict ALWAYS (possibly empty): with camera channels the trio can outlive stale fixes
     cells = [
-        ("GPS", "AGL(ft)", f"{round(float(pos['agl_ft'])):,}" if pos and pos.get("agl_ft") is not None else "\u2014"),
-        (None, "MSL(ft)", f"{round(float(pos['ele_ft'])):,}" if pos and pos.get("ele_ft") is not None else "\u2014"),
-        (None, "GS(kt)", f"{float(pos['gs_kt']):.0f}" if pos and pos.get("gs_kt") is not None else "\u2014"),
-        (None, "VS(fpm)", f"{round(float(pos['fpm'])):,}" if pos and pos.get("fpm") is not None else "\u2014"),
-        ("MOTION", "BANK", f"{float(pos['bank_deg']):+.0f}\u00b0" if pos and pos.get("bank_deg") is not None else "\u2014"),
-        (None, "PITCH", f"{float(pos['pitch_deg']):+.0f}\u00b0" if pos and pos.get("pitch_deg") is not None else "\u2014"),
-        (None, "G", f"{float(pos['g_load']):.1f}" if pos and pos.get("g_load") is not None else "\u2014"),
+        ("GPS", "AGL(ft)", f"{round(float(pos['agl_ft'])):,}" if pos.get("agl_ft") is not None else "\u2014"),
+        (None, "MSL(ft)", f"{round(float(pos['ele_ft'])):,}" if pos.get("ele_ft") is not None else "\u2014"),
+        (None, "GS(kt)", f"{float(pos['gs_kt']):.0f}" if pos.get("gs_kt") is not None else "\u2014"),
+        (None, "VS(fpm)", f"{round(float(pos['fpm'])):,}" if pos.get("fpm") is not None else "\u2014"),
+        ("MOTION", "BANK", f"{float(pos['bank_deg']):+.0f}\u00b0" if pos.get("bank_deg") is not None else "\u2014"),
+        (None, "PITCH", f"{float(pos['pitch_deg']):+.0f}\u00b0" if pos.get("pitch_deg") is not None else "\u2014"),
+        (None, "G", f"{float(pos['g_load']):.1f}" if pos.get("g_load") is not None else "\u2014"),
     ]
     for c, (chip, label, value) in enumerate(cells):
         x = (_MARGIN + c * _CELL_W) * s
@@ -659,7 +685,13 @@ def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out
             sec = int(tg)  # the clock cell is the only channel that ticks between fixes
             if (idx, live, sec) != key_card:  # text content changes ONLY on fix arrival / stale flip / second tick
                 key_card = (idx, live, sec)    # -> rasterize the band once per change, re-pipe bytes otherwise
-                card_img = _draw_card(w["pts"][idx - 1] if live else None, tg, _FONT_V, _FONT_L, k2).resize((cw, ch), Image.LANCZOS)
+                pos = dict(w["pts"][idx - 1]) if live else {}
+                if w.get("cam"):  # camera-measured trio replaces whatever the fix carried (same cells, same rule)
+                    for key, ch in (("bank_deg", "bank"), ("pitch_deg", "pitch"), ("g_load", "g")):
+                        v = _cam_val(w, ch, tg)
+                        if v is not None:
+                            pos[key] = v
+                card_img = _draw_card(pos, tg, _FONT_V, _FONT_L, k2).resize((cw, ch), Image.LANCZOS)
             sc = _scene_at(w, tg, tail_s, head_s, zoom)  # interpolated GEOMETRY (None -> blank panel)
             panel_img = _draw_panel(sc, k2).resize((pw, ph), Image.LANCZOS)
             pc.stdin.write(card_img.tobytes())
@@ -697,12 +729,18 @@ def render_clips(run_dir: str) -> list:
     if not gdoc:
         raise ValueError("render_clips requires a gps_track.json (run the gps stage first)")
     fdoc = load_field(run_dir)
+    # Burn ONLY the played timeline (MAIN segments). Raw .insv masters are a parallel capture — their IMU
+    # already rode into gdoc["camera"]; their fisheye video is never concatenated footage and never burned.
     manifest = json.load(open(os.path.join(run_dir, "manifest.json")))
-    sources = manifest["sources"]
+    sources = [s for s in manifest["sources"] if s.get("kind", "main") != "raw"]
     W, H = probe_wh(sources[0]["source"])  # footage keeps its native resolution; HUD scales to match
     k = W / 1920.0
     w = _world(gdoc["points"], fdoc or {})  # shared world frame; interpolation happens per canvas frame
     cfg = load_run_config(run_dir)  # the pilot's persisted trail window + zoom drive the burned HUD too
+    if gdoc.get("camera"):  # camera-measured attitude (content axis): per-channel (ts, values), None readings dropped
+        cs = gdoc["camera"]["samples"]
+        w["cam"] = {ch: ([r[0] for r in cs if r[j] is not None], [float(r[j]) for r in cs if r[j] is not None])
+                    for j, ch in ((1, "bank"), (2, "pitch"), (3, "g"))}
 
     hpath = os.path.join(run_dir, "highlights.json")
     with open(hpath) as fh:

@@ -13,6 +13,8 @@ data/runs/
 data/uploads/
 *.mp4
 *.mov
+*.insv
+*.lrv
 *.jpg
 *.jpeg
 *.wav

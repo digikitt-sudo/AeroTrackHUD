@@ -155,10 +155,17 @@ def _probe_duration(path: str):
         return None
 
 
+def _is_log(name: str) -> bool:
+    """ForeFlight track log by NAME (starts with 'track', .csv — mirrors gps.find_track_files)."""
+    base, ext = os.path.splitext(name)
+    return base.lower().startswith("track") and ext.lstrip(".").lower() == "csv"
+
+
 @app.get("/api/media")
 def api_media():
     """List the footage library grouped by folder — ONE FOLDER PER ANALYSIS. Each subfolder of the root
-    is one analysis unit: its mp4 clips (name order = stitch order) plus its track*.csv logs, which are
+    is one analysis unit: its mp4 clips (name order = stitch order) and raw .insv masters (parallel capture,
+    never stitched — their IMU drives the measured attitude channels), plus its track*.csv logs, which are
     copied into the run dir on creation. Root-level loose clips + logs go under a '(loose clips)' group."""
     root = _media_root()
     if not os.path.isdir(root):
@@ -174,8 +181,7 @@ def api_media():
         }
 
     def is_log(name):  # ForeFlight exports: name starts with 'track', .csv (mirrors gps.find_track_files)
-        base, ext = os.path.splitext(name)
-        return base.lower().startswith("track") and ext.lstrip(".").lower() == "csv"
+        return _is_log(name)
 
     groups = []
     loose_videos, loose_logs = [], []
@@ -189,13 +195,13 @@ def api_media():
                 fext = os.path.splitext(fname)[1].lstrip(".").lower()
                 if not os.path.isfile(fpath):
                     continue
-                if fext == "mp4":
-                    videos.append(fobj(fpath))  # only mp4 footage is offered; .lrv sidecars are skipped
+                if fext in ("mp4", "insv"):
+                    videos.append(fobj(fpath))  # linear footage + raw masters are offered; .lrv sidecars skipped
                 elif is_log(fname):
                     logs.append({"name": fname, "path": fpath})
             if videos:  # a folder without clips is not an analysis unit
                 groups.append({"name": name, "videos": videos, "logs": logs})
-        elif ext == "mp4":
+        elif ext in ("mp4", "insv"):
             loose_videos.append(fobj(path))
         elif is_log(name):
             loose_logs.append({"name": name, "path": path})
@@ -263,8 +269,7 @@ async def api_create_run(request: Request):
             continue
         seen.add(d)
         for f in sorted(os.listdir(d)):
-            b, e2 = os.path.splitext(f)
-            if b.lower().startswith("track") and e2.lstrip(".").lower() == "csv":
+            if _is_log(f):
                 logs.append(os.path.join(d, f))
     meta = _create_run(
         body.get("name") or "",
@@ -328,23 +333,35 @@ async def upload_chunk(uid: str, request: Request):
 
 @app.post("/api/uploads/{uid}/complete")
 async def upload_complete(uid: str, request: Request):
-    """Finish an upload: move the file into place and create + enqueue the run."""
-    filename, staged = _staged_file(uid)
-    if not os.path.exists(staged):
-        raise HTTPException(status_code=404, detail="Upload has no data")
+    """Finish an upload batch: move every staged file into place and create + enqueue ONE run.
+
+    A flight is a BATCH (mp4 exports + raw .insv masters + track*.csv logs), so the client lists every
+    upload_id here — not just the last. Files split by name exactly like the library picker: track logs
+    become the run's GPS source; everything else is footage, stitched in filename order (raws ride along
+    as parallel capture, never concatenated)."""
     body = await request.json()
+    uids = [uid] + [u for u in (body.get("upload_ids") or []) if u != uid]
 
     dest_dir = os.path.join(UPLOADS_DIR, ".complete")
     os.makedirs(dest_dir, exist_ok=True)
-    dest = os.path.join(dest_dir, filename)
-    shutil.move(staged, dest)
+    videos, logs = [], []
+    for u in uids:
+        filename, staged = _staged_file(u)
+        if not os.path.exists(staged):
+            raise HTTPException(status_code=404, detail=f"Upload {u} has no data")
+        dest = os.path.join(dest_dir, filename)
+        shutil.move(staged, dest)
+        (logs if _is_log(filename) else videos).append(dest)
+    videos.sort(key=lambda p: os.path.basename(p).lower())  # filename order = stitch order (library rule)
 
     meta = _create_run(
         body.get("run_name") or "",
-        [dest],
+        videos,
         gps_offset_s=body.get("gps_offset_s"),
+        logs=logs,
     )
-    shutil.rmtree(os.path.join(UPLOADS_DIR, ".staging", uid), ignore_errors=True)
+    for u in uids:
+        shutil.rmtree(os.path.join(UPLOADS_DIR, ".staging", u), ignore_errors=True)
     return {"ok": True, "run": meta}
 
 

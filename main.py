@@ -2,13 +2,15 @@
 """AeroTrackHUD orchestrator (CLI front-end for aerotrackhud/pipeline.py).
 
 Usage:
-    python main.py <flight_video.mp4> [more.mp4 ...] [--run-name NAME]
+    python main.py <flight_video.mp4|.insv> [more files ...] [--run-name NAME]
                    [--offset 12.5] [--tail 180] [--head 60]
 
-Multiple input files are stitched into ONE continuous timeline (segment offsets accumulate) —
-e.g. a flight recorded across two split GoPro files. The pilot's ForeFlight track log must be in
-the run dir as track*.csv before the pipeline runs (drop it in, then re-run). Ground height is NOT
-a flag: terrain sampled along the flown path grounds AGL, falling back to the looked-up airport elevation.
+Multiple MAIN (mp4) inputs are stitched into ONE continuous timeline (segment offsets accumulate) —
+e.g. a flight recorded across two split files. Raw .insv masters may ride along: they are never stitched,
+their embedded IMU becomes measured bank/pitch/g once attitude.fit gates pass (paired to the mains by clip
+order). The pilot's ForeFlight track log must be in the run dir as track*.csv before the pipeline runs
+(drop it in, then re-run). Ground height is NOT a flag: terrain sampled along the flown path grounds AGL,
+falling back to the looked-up airport elevation.
 
 Alignment: without --offset the camera-clock error is AUTO-ALIGNED (footage motion energy vs logged
 ground speed) and disclosed; with --offset that value is persisted instead. Either way the web app
@@ -25,7 +27,7 @@ from aerotrackhud.config import load_run_config, save_run_config
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description="AeroTrackHUD — GPS-track HUD overlay + clock alignment")
-    parser.add_argument("video", nargs="+", help="Input flight video file(s); multiple files are stitched into one timeline")
+    parser.add_argument("video", nargs="+", help="Input flight video file(s): mp4 footage (multiple = stitched into one timeline) and/or raw .insv masters (parallel capture; their IMU becomes measured attitude)")
     parser.add_argument("--run-name", default=None, help="Name for this run's data directory (default: first file's basename)")
     parser.add_argument("--offset", type=float, default=None, help="Camera clock error in seconds (positive = camera ran FAST); omit to auto-align")
     parser.add_argument("--tail", type=float, default=None, help="Seconds of flown track the HUD keeps behind the marker (default 180)")
