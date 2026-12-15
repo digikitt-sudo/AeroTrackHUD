@@ -1,8 +1,8 @@
 """End-to-end orchestration (used by BOTH the CLI main.py and the web service).
 
 A run is fully described by its directory: <run_dir>/config.json (the persisted camera-clock offset +
-trail windows + zoom — NOTHING else; the AGL ground reference comes from sampled terrain, falling back
-to the looked-up airport elevation) plus <run_dir>/sources.json listing the source media. The whole product:
+trail windows + zoom + PiP look direction — NOTHING else; the AGL ground reference comes from sampled terrain,
+falling back to the looked-up airport elevation) plus <run_dir>/sources.json listing the source media. The whole product:
 
     probe sources -> stitch full.mp4 (stream copy, never burned) -> align the pilot's GPS track log
     to the footage clock (auto first) -> the pilot watches the full footage with the LIVE web HUD and

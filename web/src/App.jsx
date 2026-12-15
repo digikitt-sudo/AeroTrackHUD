@@ -489,7 +489,213 @@ const line = (pts) => pts.map((p, i) => `${i ? 'L' : 'M'}${p[0].toFixed(1)} ${p[
 const poly = (pts) => pts.map((q) => q.join(',')).join(' ')
 const signed = (v, d) => { const s = Number(v).toFixed(d); return Number(s) >= 0 ? `+${s}` : s } // mirrors Python's "+.0f" style
 
-function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview, onPreviewDone }) {
+// ---- Perspective PiP — live mirror of aerotrackhud/virtcam.py (same numbers, same math) -------------------
+// Design geometry: square perspective view IMG=384 (<1/3 of frame width), canvas 404x406 with PAD=6 padding,
+// DX/DY=8/10 drop-shadow offset and RAD=8 rounded corners; positioned so the IMAGE's right edge lands on the
+// frame margin (design x=1878) directly below the card band. The fragment shader reproduces virtcam exactly:
+// pinhole ray -> barrel inverse by 48-iteration bisection -> equidistant fisheye projection per lens, lens
+// selected per pixel by hemisphere, MANUAL bilinear at integer source positions (NEAREST textures + texel-
+// center convention) so both surfaces sample identical pixels. Mount model is the same constant: stream 0 =
+// forward lens (right=body-right), stream 1 = aft lens (upright, so right=body-LEFT).
+
+export const PIP_IMG = 384, PIP_PAD = 6, PIP_DX = 8, PIP_DY = 10, PIP_RAD = 8 // mirrors virtcam.py
+const PIP_CW = PIP_IMG + PIP_DX + 2 * PIP_PAD // 404 design px canvas width (height 406 via aspect-ratio)
+const PIP_FOV = 60.0, PIP_K2 = -0.06          // fixed FOV + mild barrel — never zooms
+
+// look-direction presets: [yaw deg right of nose, pitch deg up] — body-fixed like a real mounted camera
+export const PIP_VIEWS = { fwd: [0, 0], left: [-90, 0], right: [90, 0], aft: [180, 0] }
+
+// mirror of virtcam.view_basis: axes of the virtual camera in body coords (F,R,D), right = cross(axis, up)
+function viewBasis(yawDeg, pitchDeg) {
+  const y = (yawDeg * Math.PI) / 180, p = (pitchDeg * Math.PI) / 180
+  const cy = Math.cos(y), sy = Math.sin(y), cp = Math.cos(p), sp = Math.sin(p)
+  const axis = [cp * cy, cp * sy, -sp]
+  const up = [-sp * cy, -sp * sy, -cp]
+  const right = [axis[1] * up[2] - axis[2] * up[1], axis[2] * up[0] - axis[0] * up[2], axis[0] * up[1] - axis[1] * up[0]]
+  return { axis, right, down: [-up[0], -up[1], -up[2]] }
+}
+
+const PIP_VS = `attribute vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }`
+const PIP_FS = `precision highp float;
+uniform sampler2D uTA, uTB; uniform vec2 uRes, uSrc; uniform vec4 uImg, uSh;
+uniform float uRad, uBw, uT; uniform vec3 uAxis, uRight, uDown; uniform vec2 uFdec;
+const float K2 = -0.06;                       // mirrors virtcam.K2 (bisection below solves rd = r(1+K2r^2))
+float cover(vec2 p, vec4 box, float r){       // rounded-rect coverage, ~1px AA edge (PIL: SS raster + Lanczos)
+  vec2 q = abs(p - 0.5*(box.xy+box.zw)) - (0.5*(box.zw-box.xy) - r);
+  return smoothstep(1.0, -1.0, length(max(q,0.0)) + min(max(q.x,q.y),0.0) - r);
+}
+vec3 tap(sampler2D t, vec2 px){ return texture2D(t, (px+0.5)/uSrc).rgb; }  // texel centers == sample points
+vec3 bl(sampler2D t, vec2 p){               // manual bilinear — exact mirror of virtcam.warp_frame's gather
+  float fx = fract(p.x), fy = fract(p.y);
+  vec2 q = floor(p);
+  float X0 = clamp(q.x, 0.0, uSrc.x-1.0), Y0 = clamp(q.y, 0.0, uSrc.y-1.0);
+  float X1 = min(X0+1.0, uSrc.x-1.0), Y1 = min(Y0+1.0, uSrc.y-1.0);
+  return tap(t, vec2(X0,Y0))*(1.0-fx)*(1.0-fy) + tap(t, vec2(X1,Y0))*fx*(1.0-fy)
+       + tap(t, vec2(X0,Y1))*(1.0-fx)*fy      + tap(t, vec2(X1,Y1))*fx*fy;
+}
+void main(){
+  vec2 f = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);   // top-down device coords (PIL canvas convention)
+  float aSh = cover(f, uSh, uRad);
+  vec4 outc = vec4(0.0, 0.0, 0.0, aSh*0.588);               // drop shadow == PIL fill alpha 150/255
+  float aImg = cover(f, uImg, uRad);
+  if (aImg > 0.0) {
+    vec2 ui = (f - uImg.xy) / (uImg.zw - uImg.xy);          // [0,1]^2 inside the image square
+    float qx = (ui.x-0.5)*2.0*uT, qy = (ui.y-0.5)*2.0*uT;   // normalized pinhole coords (resolution-free)
+    float rdd = max(length(vec2(qx,qy)), 0.0);
+    float lo = 0.0, hi = sqrt(-1.0/(3.0*K2));               // bisection on the monotone branch — virtcam.undistort
+    for (int i = 0; i < 48; i++) { float m = 0.5*(lo+hi); if (m*(1.0+K2*m*m) < rdd) lo = m; else hi = m; }
+    float th = atan(0.5*(lo+hi));                           // pinhole: theta = atan(r)
+    float phi = atan(qy, qx);
+    vec3 d = uAxis*cos(th) + (uRight*cos(phi) + uDown*sin(phi))*sin(th);   // unit ray in BODY coords
+    float cA = d.x;                                          // lens A axis == body forward (fixed mount)
+    vec2 cc = (uSrc-1.0)*0.5, wa = vec2(d.y, d.z), wb = vec2(-d.y, d.z);   // image-plane components per lens
+    float tfa = acos(clamp(cA,-1.0,1.0)),  ra = max(length(wa), 1e-9);     // equidistant: rs = f_dec*theta
+    float tfb = acos(clamp(-cA,-1.0,1.0)), rb = max(length(wb), 1e-9);
+    vec2 pxA = cc + wa*(uFdec.x*tfa/ra), pxB = cc + wb*(uFdec.y*tfb/rb);
+    vec3 rgb = cA > 0.0 ? bl(uTA, pxA) : bl(uTB, pxB);      // hemisphere picks the lens — virtcam.source_lut
+    float aIn = cover(f, vec4(uImg.xy+vec2(uBw), uImg.zw-vec2(uBw)), max(uRad-uBw, 0.5));
+    float ring = clamp(aImg - aIn, 0.0, 1.0);               // thin light border (the "picture frame")
+    outc = mix(outc, vec4(mix(rgb, vec3(0.973,0.98,0.988), ring*0.92), 1.0), aImg);
+  }
+  gl_FragColor = outc;
+}`
+
+function VirtPip({ vref, name, vc, yaw, pitch, onSteer }) {
+  const canvasRef = useRef(null)
+  const aRef = useRef(null), bRef = useRef(null) // hidden per-lens players (the browser cannot demux .insv)
+  const glRef = useRef(null)                     // {gl, u:{...locations}, texA, texB}
+  const keyRef = useRef('\u0000')                // lens-file pair currently loaded ('\0' = none)
+  const dragRef = useRef(null)
+  const dirtyRef = useRef(true)                  // redraw needed even while paused (seek / steer / resize)
+
+  useEffect(() => { // WebGL init once: fullscreen triangle + NEAREST textures (the bilinear is manual)
+    const gl = canvasRef.current.getContext('webgl', { alpha: true, premultipliedAlpha: false })
+    if (!gl) return
+    const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s }
+    const prog = gl.createProgram()
+    gl.attachShader(prog, sh(gl.VERTEX_SHADER, PIP_VS))
+    gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, PIP_FS))
+    gl.linkProgram(prog)
+    gl.useProgram(prog)
+    const buf = gl.createBuffer()
+    gl.bindBuffer(gl.ARRAY_BUFFER, buf)
+    gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 3, -1, -1, 3]), gl.STATIC_DRAW) // one big triangle
+    const loc = gl.getAttribLocation(prog, 'aPos')
+    gl.enableVertexAttribArray(loc)
+    gl.vertexAttribPointer(loc, 2, gl.FLOAT, false, 0, 0)
+    const tex = () => {
+      const t = gl.createTexture()
+      gl.bindTexture(gl.TEXTURE_2D, t)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST) // manual bilinear in the shader
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]))
+      return t
+    }
+    const u = (n) => gl.getUniformLocation(prog, n)
+    glRef.current = { gl, u: { Res: u('uRes'), Src: u('uSrc'), Img: u('uImg'), Sh: u('uSh'), Rad: u('uRad'), Bw: u('uBw'), T: u('uT'), Axis: u('uAxis'), Right: u('uRight'), Down: u('uDown'), Fdec: u('uFdec'), TA: u('uTA'), TB: u('uTB') }, texA: tex(), texB: tex() }
+    gl.clearColor(0, 0, 0, 0)
+    dirtyRef.current = true
+  }, [])
+
+  useEffect(() => { dirtyRef.current = true }, [yaw, pitch]) // steering re-renders the still frame immediately
+
+  function tick() {
+    const v = vref.current, a = aRef.current, b = bRef.current, cv = canvasRef.current
+    const G = glRef.current
+    if (!v || !a || !b || !cv || !G) return
+    const t = v.currentTime || 0
+    const seg = (vc.segments || []).find((s) => t >= Number(s.main_offset) && t < Number(s.main_offset) + Number(s.duration))
+    const key = seg ? seg.lens_rel.join('|') : ''
+    if (key !== keyRef.current) { // segment boundary -> repoint BOTH hidden players at that raw's lens files
+      keyRef.current = key
+      if (seg) {
+        a.src = `/runs/${encodeURIComponent(name)}/${seg.lens_rel[0]}`
+        b.src = `/runs/${encodeURIComponent(name)}/${seg.lens_rel[1]}`
+      } else {
+        a.removeAttribute('src'); b.removeAttribute('src'); a.load(); b.load()
+      }
+      dirtyRef.current = true
+    }
+    const p = seg ? t - Number(seg.main_offset) + Number(seg.k_s) : null // raw-local time of THIS content instant
+    for (const lv of [a, b]) {
+      if (!lv.getAttribute('src')) continue
+      if (v.paused === !lv.paused) v.paused ? lv.pause() : lv.play().catch(() => {}) // mirror play state
+    }
+    if (p != null && (v.paused || Math.abs(a.currentTime - p) > 0.5)) {
+      try { a.currentTime = p; b.currentTime = p } catch { /* metadata not ready yet — next tick retries */ }
+      dirtyRef.current = true
+    }
+    const dpr = window.devicePixelRatio || 1
+    const wpx = Math.max(1, Math.round(cv.clientWidth * dpr))
+    if (cv.width !== wpx || cv.height !== Math.round(wpx * ((PIP_IMG + PIP_DY + 2 * PIP_PAD) / PIP_CW))) {
+      cv.width = wpx; cv.height = Math.round(wpx * ((PIP_IMG + PIP_DY + 2 * PIP_PAD) / PIP_CW))
+      dirtyRef.current = true
+    }
+    const { gl, u, texA, texB } = G
+    gl.viewport(0, 0, cv.width, cv.height)
+    if (p == null) { gl.clear(gl.COLOR_BUFFER_BIT); dirtyRef.current = false; return } // outside raw coverage
+    if (v.paused && !dirtyRef.current) return // paused + clean: the last drawn frame stands
+    if (a.readyState < 2 || b.readyState < 2) return // honest: nothing decoded yet -> previous frame stays
+    const s = cv.width / PIP_CW // device px per design px (aspect locked, so one scale serves both axes)
+    gl.uniform2f(u.Res, cv.width, cv.height)
+    gl.uniform2f(u.Src, vc.src_w, vc.src_h)
+    gl.uniform4f(u.Img, PIP_PAD * s, PIP_PAD * s, (PIP_PAD + PIP_IMG) * s, (PIP_PAD + PIP_IMG) * s)
+    gl.uniform4f(u.Sh, (PIP_PAD + PIP_DX) * s, (PIP_PAD + PIP_DY) * s, (PIP_PAD + PIP_DX + PIP_IMG) * s, (PIP_PAD + PIP_DY + PIP_IMG) * s)
+    gl.uniform1f(u.Rad, PIP_RAD * s)
+    gl.uniform1f(u.Bw, 2 * s)
+    gl.uniform1f(u.T, Math.tan((PIP_FOV / 2) * (Math.PI / 180)))
+    const vb = viewBasis(yaw, pitch)
+    gl.uniform3fv(u.Axis, vb.axis); gl.uniform3fv(u.Right, vb.right); gl.uniform3fv(u.Down, vb.down)
+    gl.uniform2f(u.Fdec, (vc.src_w / 2) / ((vc.lenses[0].half_fov_deg * Math.PI) / 180), (vc.src_w / 2) / ((vc.lenses[1].half_fov_deg * Math.PI) / 180))
+    gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texA); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a)
+    gl.uniform1i(u.TA, 0)
+    gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texB); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, b)
+    gl.uniform1i(u.TB, 1)
+    gl.clear(gl.COLOR_BUFFER_BIT)
+    gl.drawArrays(gl.TRIANGLES, 0, 3)
+    dirtyRef.current = false
+  }
+
+  const tickRef = useRef(tick)
+  useEffect(() => { tickRef.current = tick }) // freshest closure (new yaw/pitch/vc each render)
+  useEffect(() => {
+    let raf = 0
+    const step = () => { tickRef.current(); raf = requestAnimationFrame(step) }
+    raf = requestAnimationFrame(step)
+    return () => cancelAnimationFrame(raf)
+  }, [])
+
+  function dragStart(e) {
+    e.currentTarget.setPointerCapture(e.pointerId)
+    dragRef.current = { x: e.clientX, y: e.clientY, base: { yaw, pitch } } // start from what's on screen now
+  }
+  function dragMove(e) {
+    const d = dragRef.current
+    if (!d) return
+    // content follows the finger: drag LEFT -> view yaws RIGHT (yaw decreases with +dx); drag DOWN -> up
+    const yawN = ((((d.base.yaw - (e.clientX - d.x) * 0.25 + 180) % 360) + 360) % 360) - 180
+    const pitchN = Math.min(85, Math.max(-85, d.base.pitch + (e.clientY - d.y) * 0.2))
+    onSteer(Math.round(yawN * 10) / 10, Math.round(pitchN * 10) / 10)
+  }
+
+  return (
+    <>
+      <video ref={aRef} muted playsInline preload="auto" style={{ display: 'none' }} />
+      <video ref={bRef} muted playsInline preload="auto" style={{ display: 'none' }} />
+      <canvas
+        ref={canvasRef} className="pip" title="Drag to steer the perspective view"
+        onPointerDown={dragStart}
+        onPointerMove={dragMove}
+        onPointerUp={() => { dragRef.current = null }}
+        onPointerCancel={() => { dragRef.current = null }}
+      />
+    </>
+  )
+}
+
+function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview, onPreviewDone, pipYaw, pipPitch, onPip }) {
   const tlRef = useRef(0) // last playhead position (global stitched seconds)
   const dragRef = useRef(null) // pointer-drag origin while steering the camera
   // LIVE clock alignment: display time of each fix = raw_t + current estimate — no re-analysis needed.
@@ -659,6 +865,17 @@ function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview,
           <button key={m} className={mode === m ? 'on' : ''} onClick={() => { setMode(m); setCam(VIEWS[m]); }}>{lab}</button>
         ))}
       </div>
+      {/* perspective PiP over the raw dual-fisheye master + its look-direction presets (live; Apply persists) */}
+      {gps.virtcam && (
+        <>
+          <VirtPip vref={vref} name={name} vc={gps.virtcam} yaw={pipYaw} pitch={pipPitch} onSteer={onPip} />
+          <div className="pipbtns" role="group" aria-label="perspective view">
+            {Object.entries(PIP_VIEWS).map(([m, [y, p]]) => (
+              <button key={m} className={pipYaw === y && pipPitch === p ? 'on' : ''} onClick={() => onPip(y, p)}>{m}</button>
+            ))}
+          </div>
+        </>
+      )}
     </div>
   )
 }
@@ -692,21 +909,25 @@ function RunDetail({ name, back }) {
   }
 
   // Settings — all LIVE: every fix carries raw_t, so typing a new offset shifts the HUD instantly;
-  // trail windows resize it instantly too. Apply persists all three and re-burns with the same look.
+  // trail windows resize it instantly too. Apply persists all of them and re-burns with the same look.
   const cfg = detail?.config
   const [offV, setOffV] = useState(null)
   const [tailV, setTailV] = useState(null)
   const [headV, setHeadV] = useState(null)
   const [zoomV, setZoomV] = useState(null)
+  const [pipYawV, setPipYawV] = useState(null)   // perspective PiP look direction (live; Apply persists)
+  const [pipPitchV, setPipPitchV] = useState(null)
   const offCur = offV ?? cfg?.gps_offset_s ?? detail?.gps?.clock?.offset_s ?? 0
   const tailCur = tailV ?? cfg?.tail_s ?? TAIL_S
   const headCur = headV ?? cfg?.head_s ?? HEAD_S
   const zoomCur = zoomV ?? cfg?.zoom ?? 1 // view-scale multiplier (both px/m scales)
+  const pipYawCur = pipYawV ?? cfg?.pip_yaw_deg ?? 0
+  const pipPitchCur = pipPitchV ?? cfg?.pip_pitch_deg ?? 0
 
   async function applySettings() {
     try {
-      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur) })
-      setOffV(null); setTailV(null); setHeadV(null); setZoomV(null)
+      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur), pip_yaw_deg: Number(pipYawCur), pip_pitch_deg: Number(pipPitchCur) })
+      setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipYawV(null); setPipPitchV(null)
       setDetail(null) // re-analysis started -> clear so the poll effect tracks the new job
       setReload((r) => r + 1)
     } catch (e) { setErr(String(e)) }
@@ -764,9 +985,9 @@ function RunDetail({ name, back }) {
       {gps && detail.full && (
         <div className="clip-card" style={{ borderLeftColor: '#f97316' }}>
           <h3 style={{ marginTop: 0 }}>🎬 Full footage — live HUD</h3>
-          <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} />
+          <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} pipYaw={pipYawCur} pipPitch={pipPitchCur} onPip={(y, p) => { setPipYawV(y); setPipPitchV(p) }} />
           <p className="hint" style={{ margin: '6px 0 0' }}>
-            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. Pick a view preset or drag the lower-right panel to spin/tilt by hand (live only); Auto is what gets burned into clips.</p>
+            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. Pick a view preset or drag the lower-right panel to spin/tilt by hand (live only); Auto is what gets burned into clips. When the run carries raw masters, the upper-right square is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around — Apply burns it in at your chosen direction.</p>
           <div className="settings">
             <label className="field"><span>Clock offset (s)</span>
               <div className="stepper">
@@ -797,8 +1018,8 @@ function RunDetail({ name, back }) {
               </div>
             </label>
             <button className="primary" style={{ marginTop: 0 }} onClick={applySettings}>Apply &amp; re-burn</button>
-            {(offV != null || tailV != null || headV != null || zoomV != null) && (
-              <button className="link" onClick={() => { setOffV(null); setTailV(null); setHeadV(null); setZoomV(null) }}>discard</button>
+            {(offV != null || tailV != null || headV != null || zoomV != null || pipYawV != null || pipPitchV != null) && (
+              <button className="link" onClick={() => { setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipYawV(null); setPipPitchV(null) }}>discard</button>
             )}
           </div>
         </div>
@@ -925,7 +1146,7 @@ function NewRun({ created, back }) {
       </label>
 
       <p className="hint" style={{ margin: '4px 0' }}>
-        One folder = one analysis: a folder's clips get stitched into one timeline (raw .insv masters ride along as parallel capture — their IMU becomes measured BANK/PITCH/G) and its ForeFlight track logs are imported automatically — nothing else to configure. The nearest airport's real runways AND its elevation are looked up and cached (that elevation grounds AGL), the camera-clock error is auto-aligned (motion ↔ ground speed), and you fine-tune live in the browser. Applying a final offset burns the takeoff/landing/cruise highlights with the same HUD.
+        One folder = one analysis: a folder's clips get stitched into one timeline (raw .insv masters ride along as parallel capture — their IMU becomes measured BANK/PITCH/G and their dual fisheye video becomes the steerable perspective PiP) and its ForeFlight track logs are imported automatically — nothing else to configure. The nearest airport's real runways AND its elevation are looked up and cached (that elevation grounds AGL), the camera-clock error is auto-aligned (motion ↔ ground speed), and you fine-tune live in the browser. Applying a final offset burns the takeoff/landing/cruise highlights with the same HUD.
       </p>
 
       <div className="row">

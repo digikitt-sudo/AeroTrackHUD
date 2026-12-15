@@ -3,7 +3,8 @@
 The whole product is: align the pilot's GPS track log to the footage clock, float the HUD live over
 the full footage in the browser, and (once the alignment is confirmed) burn it into takeoff/landing/
 cruise highlights. What a run needs from the PILOT is only the camera-clock offset (None = auto-align
-it yourself; persisting one unlocks burning) plus the trail windows + zoom — nothing else. Field
+it yourself; persisting one unlocks burning) plus the trail windows + zoom and — on runs with raw masters —
+the perspective PiP look direction: nothing else. Field
 elevation is NOT configured anymore: the same cached OurAirports lookup that supplies runway geometry
 (field.json) carries the airport elevation, so AGL grounds itself with zero pilot input.
 """
@@ -29,6 +30,9 @@ class RunConfig:
     head_s: float = 60.0   # seconds of future path the HUD shows AHEAD of the marker (pilot-adjustable, live)
     zoom: float = 1.0      # panel view scale multiplier on BOTH px/m scales (cross-track + altitude);
                            # 1.0 = design default; pilot-adjustable, live in the browser like the rest
+    pip_yaw_deg: float = 0.0    # perspective PiP look direction, degrees RIGHT of the nose (body-fixed —
+                                # only meaningful when the run carries raw .insv masters; 0/0 = straight ahead)
+    pip_pitch_deg: float = 0.0  # ...and degrees UP of the horizon along the body axis
 
 
 def save_run_config(run_dir: str, cfg: RunConfig) -> str:

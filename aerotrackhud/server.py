@@ -390,27 +390,34 @@ async def api_settings(name: str, request: Request):
     Everything is FINE-TUNED LIVE in the browser first: every fix carries raw_t, so the HUD shifts
     instantly as you type — watch the footage until the HUD matches what is visibly on screen, THEN
     apply here. `offset_s` = camera clock error (positive = camera ran FAST); tail/head = seconds of
-    flown track kept BEHIND / future path shown AHEAD. Re-analysis realigns the track and re-burns."""
+    flown track kept BEHIND / future path shown AHEAD; pip_yaw_deg/pip_pitch_deg = where the perspective
+    PiP looks (degrees right/up of the nose, body-fixed — runs with raw masters only). Re-analysis
+    realigns the track and re-burns."""
     run_dir = _run_dir(name)
     body = await request.json()
     try:
         offset_s = float(body.get("offset_s"))
         tail_s, head_s = float(body.get("tail_s")), float(body.get("head_s"))
         zoom = float(body.get("zoom", 1.0))
+        pip_yaw, pip_pitch = float(body.get("pip_yaw_deg", 0.0)), float(body.get("pip_pitch_deg", 0.0))
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="offset_s, tail_s and head_s must be numbers (seconds); zoom a number")
     if not (5.0 <= tail_s <= 3600.0) or not (5.0 <= head_s <= 3600.0):
         raise HTTPException(status_code=400, detail="trail windows must be between 5 and 3600 seconds")
     if not (0.25 <= zoom <= 4.0):
         raise HTTPException(status_code=400, detail="zoom must be between 0.25 and 4")
+    if not (-180.0 <= pip_yaw <= 180.0) or not (-90.0 <= pip_pitch <= 90.0):
+        raise HTTPException(status_code=400, detail="PiP look direction must stay within yaw ±180° / pitch ±90°")
     cfg_path = os.path.join(run_dir, "config.json")
     if not os.path.exists(cfg_path):
         raise HTTPException(status_code=409, detail=f"Run '{name}' has no config to update")
     cfg = load_run_config(run_dir)
     cfg.gps_offset_s, cfg.tail_s, cfg.head_s, cfg.zoom = offset_s, tail_s, head_s, zoom
+    cfg.pip_yaw_deg, cfg.pip_pitch_deg = pip_yaw, pip_pitch
     save_run_config(run_dir, cfg)
     job_manager.enqueue(run_dir)
-    return {"ok": True, "offset_s": offset_s, "tail_s": tail_s, "head_s": head_s, "zoom": zoom}
+    return {"ok": True, "offset_s": offset_s, "tail_s": tail_s, "head_s": head_s, "zoom": zoom,
+            "pip_yaw_deg": pip_yaw, "pip_pitch_deg": pip_pitch}
 
 
 @app.post("/api/runs/{name}/highlights")

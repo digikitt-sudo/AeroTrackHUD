@@ -59,7 +59,11 @@ def ingest_videos(video_paths: list, run_dir: str) -> dict:
     if os.path.exists(path):
         with open(path, encoding="utf-8") as fh:
             old = json.load(fh)
-        if [s.get("source") for s in old.get("sources", [])] == list(video_paths):
+        srcs = old.get("sources", [])
+        # Reuse ONLY when it covers exactly these sources AND every entry carries the full meta downstream
+        # needs (older manifests probed raw masters without width/height/duration — those get re-probed).
+        if [s.get("source") for s in srcs] == list(video_paths) and all(
+                "width" in s and "duration" in s for s in srcs):
             return old
 
     metas, offset = [], 0.0

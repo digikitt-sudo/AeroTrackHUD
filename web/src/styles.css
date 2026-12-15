@@ -65,6 +65,13 @@ button.primary:disabled { opacity: .5; cursor: default; }
 .viewbtns { position: absolute; right: 8px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 4px; z-index: 2; } /* view presets stacked vertically on the right — clear of the progress bar AND the corner compass rose */
 .viewbtns button { background: rgba(15, 23, 42, .72); color: var(--muted); border: 1px solid var(--line); border-radius: 8px; padding: 4px 9px; font: inherit; font-size: 12px; cursor: pointer; }
 .viewbtns button.on { color: var(--text); border-color: var(--accent); background: rgba(56, 189, 248, .16); }
+/* Perspective PiP (raw masters only): design fractions of virtcam.LEFT/CANVAS_W/TOP — the canvas IS the drag
+   surface; its internal warp mirrors overlay._draw_pip + virtcam.warp_frame exactly. */
+.pip { position: absolute; left: 77.5%; top: 12.407%; width: 21.04%; aspect-ratio: 404 / 406; cursor: grab; touch-action: none; }
+.pip:active { cursor: grabbing; }
+.pipbtns { position: absolute; left: 8px; top: 50%; transform: translateY(-50%); display: flex; flex-direction: column; gap: 4px; z-index: 2; } /* PiP look-direction presets — mirrored to viewbtns on the empty LEFT edge */
+.pipbtns button { background: rgba(15, 23, 42, .72); color: var(--muted); border: 1px solid var(--line); border-radius: 8px; padding: 4px 9px; font: inherit; font-size: 12px; cursor: pointer; }
+.pipbtns button.on { color: var(--text); border-color: var(--accent); background: rgba(56, 189, 248, .16); }
 .off-row { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .off-row label { display: flex; flex-direction: column; gap: 3px; color: var(--muted); font-size: 11px; }
 .settings { display: flex; gap: 12px; flex-wrap: wrap; align-items: end; margin-top: 8px; }

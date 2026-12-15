@@ -33,6 +33,13 @@ Two surfaces, ONE design (the web mirror lives in web/src/App.jsx and must agree
     corner (= the VIDEO frame's bottom-right corner, since the panel IS that quadrant) and keeps TRUE
     orientation honest (the red tip IS north — no letter). No grid.
 
+  * upper-right PICTURE-FRAME PiP (only when the run carries raw .insv masters): a fixed-FOV perspective view
+    warped out of the dual fisheye by virtcam, oriented by the pilot's persisted look direction (config
+    pip_yaw_deg / pip_pitch_deg — body-fixed like a real mounted camera: the horizon banks with the aircraft).
+    Square, strictly less than 1/3 of the frame width, drop shadow + rounded corners; its decode window is the
+    PAIRED raw segment shifted by the measured footage<->footage offset K, so PiP content and main footage are
+    the same instants. The web mirror renders this in a fragment shader over two <video> textures (live).
+
 RESOLUTION: everything is designed in a 1920x1080 DESIGN space, but the canvases are RASTERIZED at
 the footage's REAL resolution (probed with ffprobe): _world/_scene_at stay design-space and every draw call
 multiplies coordinates, stroke widths, dashes, glyph and fonts by k = W/1920 — then that raster is drawn
@@ -61,6 +68,7 @@ import shutil
 import subprocess
 import tempfile
 
+from . import virtcam
 from .config import load_run_config
 from .field import load_field
 from .gps import load_gps
@@ -623,6 +631,31 @@ def _draw_panel(sc, s):
     return panel
 
 
+def _draw_pip(img, s):
+    """One PiP frame: the warped perspective view (or None -> fully transparent) inside a 'picture frame' —
+    rounded corners + offset drop shadow + thin light border, at SUPER-SAMPLE scale `s` (= k*_SS; the caller
+    Lanczos-downsamples to native px). Geometry constants live in virtcam so the browser shader draws the
+    identical frame. The shadow is one solid offset rounded rect (browser: same fill with a smoothstep edge —
+    visually equivalent softness, both surfaces agree on shape and placement)."""
+    from PIL import Image, ImageDraw
+
+    cv = Image.new("RGBA", (round(virtcam.CANVAS_W * s), round(virtcam.CANVAS_H * s)), (0, 0, 0, 0))
+    if img is None:
+        return cv
+    dp = ImageDraw.Draw(cv)
+    pad = virtcam.PAD * s
+    side = img.shape[0]  # the warped square, already rasterized at this scale
+    box = [pad, pad, pad + side, pad + side]
+    r = round(virtcam.RAD * s)
+    dp.rounded_rectangle([box[0] + virtcam.DX * s, box[1] + virtcam.DY * s, box[2] + virtcam.DX * s,
+                          box[3] + virtcam.DY * s], radius=r, fill=(0, 0, 0, 150))  # drop shadow (down-right)
+    mask = Image.new("L", (side, side), 0)
+    ImageDraw.Draw(mask).rounded_rectangle([0, 0, side - 1, side - 1], radius=r, fill=255)
+    cv.paste(Image.fromarray(img).convert("RGBA"), (round(pad), round(pad)), mask)
+    dp.rounded_rectangle(box, radius=r, outline=(248, 250, 252, 235), width=max(1, int(round(2 * s))))
+    return cv
+
+
 _FONT_V = None  # loaded lazily in _burn_window (PIL import lives there)
 _FONT_L = None
 _FONT_R = None  # small font for runway designators
@@ -640,7 +673,7 @@ def probe_wh(path: str) -> tuple:
     return int(st["width"]), int(st["height"])
 
 
-def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out_path: str, k: float):
+def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out_path: str, k: float, vc=None):
     """Composite HUD canvases onto ONE source segment's slice of a highlight window.
 
     `w` is the shared world frame (raw ~1 Hz fixes); every canvas frame interpolates it at its own
@@ -648,6 +681,10 @@ def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out
     no longer stepping once per second. A clip boundary never truncates the look-ahead windows: at the
     first frame of a clip the orange tail already holds the minutes before it and the gray head
     continues past its end — exactly what the web preview showed the pilot.
+
+    `vc` (None when this run has no raw master) carries the paired raw segment + K: content at main-local
+    m sits at raw-local p = m + K, so the PiP decode window is [lo+K, hi+K] and its frame i lands on canvas
+    frame i. The warped perspective view rides in as a third overlay — top-right picture-frame square.
 
     Canvases are rasterized at k*_SS (k = realWidth/1920) then Lanczos-downsampled to NATIVE px — PIL
     has no anti-aliasing, so this is what keeps stroke edges smooth instead of stair-stepped. Footage
@@ -674,6 +711,12 @@ def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out
     cw, ch = round(_CARD_W * k), round(_CARD_H * k)
     pw, ph = round(_PW * k), round(_PH * k)
     pc, pp = pipe(cards, (cw, ch)), pipe(panel_mov, (pw, ph))
+    gen = None
+    if vc:  # frame-locked decode of the PAIRED raw master on its own local axis (p = m + K)
+        gen = virtcam.decode_frames(vc["raw_source"], lo + float(vc["k_s"]), hi + float(vc["k_s"]),
+                                    _HUD_FPS, int(vc["src_w"]), int(vc["src_h"]))
+    pip_mov = os.path.join(tmp, "pip.mov")
+    ppi = pipe(pip_mov, (round(virtcam.CANVAS_W * k), round(virtcam.CANVAS_H * k))) if vc else None
     try:
         n = int(math.ceil((hi - lo) * _HUD_FPS)) + 1
         key_card = None
@@ -687,17 +730,22 @@ def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out
                 key_card = (idx, live, sec)    # -> rasterize the band once per change, re-pipe bytes otherwise
                 pos = dict(w["pts"][idx - 1]) if live else {}
                 if w.get("cam"):  # camera-measured trio replaces whatever the fix carried (same cells, same rule)
-                    for key, ch in (("bank_deg", "bank"), ("pitch_deg", "pitch"), ("g_load", "g")):
-                        v = _cam_val(w, ch, tg)
+                    for fld, chan in (("bank_deg", "bank"), ("pitch_deg", "pitch"), ("g_load", "g")):
+                        v = _cam_val(w, chan, tg)
                         if v is not None:
-                            pos[key] = v
+                            pos[fld] = v
                 card_img = _draw_card(pos, tg, _FONT_V, _FONT_L, k2).resize((cw, ch), Image.LANCZOS)
             sc = _scene_at(w, tg, tail_s, head_s, zoom)  # interpolated GEOMETRY (None -> blank panel)
             panel_img = _draw_panel(sc, k2).resize((pw, ph), Image.LANCZOS)
             pc.stdin.write(card_img.tobytes())
             pp.stdin.write(panel_img.tobytes())
+            if ppi:  # perspective view from the raw master — warp every canvas frame (content is photographic;
+                rgb_h = next(gen, None)  # the bilinear resample IS its anti-aliasing)
+                pip_img = _draw_pip(virtcam.warp_frame(rgb_h, vc["lut"]) if rgb_h is not None else None, k2)
+                ppi.stdin.write(pip_img.resize((round(virtcam.CANVAS_W * k), round(virtcam.CANVAS_H * k)),
+                                              Image.LANCZOS).tobytes())
     finally:
-        for p in (pc, pp):
+        for p in (pc, pp) + ((ppi,) if ppi else ()):
             try:
                 p.stdin.close()
             except BrokenPipeError:
@@ -705,12 +753,17 @@ def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out
             p.wait()
 
     # Cards band across the TOP (full width; clock right-aligned inside it), panel flush into the
-    # bottom-right corner — both native px.
-    cmd = [
-        "ffmpeg", "-y", "-v", "error", "-ss", f"{lo:.3f}", "-to", f"{hi:.3f}", "-i", src["source"],
-        "-i", cards, "-i", panel_mov,
-        "-filter_complex",
-        f"[0:v][1:v]overlay=0:{round(24 * k)}[t1];[t1][2:v]overlay=W-w:H-h[out]",
+    # bottom-right corner, PiP picture-frame at its design spot — all native px.
+    fc = f"[0:v][1:v]overlay=0:{round(24 * k)}[t1];[t1][2:v]overlay=W-w:H-h"
+    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", f"{lo:.3f}", "-to", f"{hi:.3f}", "-i", src["source"],
+           "-i", cards, "-i", panel_mov]
+    if ppi:
+        fc += f"[t2];[t2][3:v]overlay={round(virtcam.LEFT * k)}:{round(virtcam.TOP * k)}[out]"
+        cmd += ["-i", pip_mov]
+    else:
+        fc += "[out]"
+    cmd += [
+        "-filter_complex", fc,
         "-map", "[out]", "-map", "0:a?",
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
         "-c:a", "aac", out_path,
@@ -747,6 +800,14 @@ def render_clips(run_dir: str) -> list:
         data = json.load(fh)
     items = data.get("items", [])
 
+    # Perspective view (raw masters present): ONE gather map for the whole run — the view direction is fixed
+    # config like tail/head/zoom, and the warp math is resolution-independent so any grid size agrees.
+    vcfg = gdoc.get("virtcam")
+    lut = None
+    if vcfg:
+        lut = virtcam.source_lut(vcfg["lenses"], int(vcfg["src_w"]), int(vcfg["src_h"]),
+                                 cfg.pip_yaw_deg, cfg.pip_pitch_deg, round(virtcam.IMG * k * _SS))
+
     out_dir = os.path.join(run_dir, "highlights")
     os.makedirs(out_dir, exist_ok=True)
 
@@ -766,8 +827,15 @@ def render_clips(run_dir: str) -> list:
                 gs, ge = max(start, s0), min(end, s1)
                 if ge <= gs:
                     continue
+                vc = None
+                if vcfg:  # the raw segment PAIRED with this main one (same clip order -> same offset)
+                    seg = next((s for s in vcfg["segments"]
+                                if abs(float(s["main_offset"]) - float(src["timeline_offset"])) < 1e-6), None)
+                    if seg:
+                        vc = {"lut": lut, "raw_source": seg["raw_source"], "k_s": seg["k_s"],
+                              "src_w": int(vcfg["src_w"]), "src_h": int(vcfg["src_h"])}
                 part = os.path.join(tmp, f"part{len(parts)}.mp4")
-                _burn_window(src, w, cfg.tail_s, cfg.head_s, cfg.zoom, gs, ge, part, k)
+                _burn_window(src, w, cfg.tail_s, cfg.head_s, cfg.zoom, gs, ge, part, k, vc)
                 parts.append(part)
             if not parts:
                 continue

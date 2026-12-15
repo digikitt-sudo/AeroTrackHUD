@@ -131,5 +131,7 @@ def ensure_telemetry(run_dir: str, manifest: dict) -> list:
         K = float(doc["k_s"])
         placed = [[round(off_j + s[0] - K, 3), *s[1:]] for s in doc["imu"]]
         out.append({"source": rs["source"], "placed": True, "samples": placed,
-                    "calibration": doc.get("calibration", []), "gate_r_sync": doc.get("gate_r_sync")})
+                    "calibration": doc.get("calibration", []), "gate_r_sync": doc.get("gate_r_sync"),
+                    "main_offset": off_j, "main_duration": float(paired["duration"]), "k_s": K,
+                    "width": int(rs["width"]), "height": int(rs["height"])})
     return out

@@ -747,9 +747,10 @@ def process_run(run_dir):
     #      AFTER channels() so it can reuse each fix's resolved course/speed/surface state; when its gates pass
     #      these measured channels REPLACE the track-derived ones (the pilot chose "camera IMU replaces"). --
     camera = None
+    virtcam_doc = None
     if any(s.get("kind") == "raw" for s in manifest.get("sources", [])):
         from . import camera as cam_mod
-        from . import attitude
+        from . import attitude, virtcam as vc_mod
         placed = cam_mod.ensure_telemetry(run_dir, manifest)
         flat = [smp for grp in placed if grp.get("placed") for smp in grp["samples"]]
         if flat:
@@ -760,6 +761,20 @@ def process_run(run_dir):
                 camera = {"samples": cam_doc["samples"], "meta": cam_doc["meta"]}
                 print(f"[camera] measured attitude on {len(cam_doc['samples'])} content-axis samples "
                       f"(turn-rate r={cam_doc['meta']['gate_r_turn_rate']}, pitch r={cam_doc['meta']['gate_r_pitch']})")
+        # The fisheye VIDEO side: per-lens mp4s for the browser + one virtcam segment per paired raw. This
+        # is independent of the attitude gates above — the perspective view works regardless.
+        ok = [r for r in placed if r.get("placed")]
+        if ok:
+            segments = []
+            for r in ok:
+                rels = vc_mod.ensure_lens_streams(r["source"], run_dir)
+                segments.append({"raw_source": r["source"], "main_offset": r["main_offset"],
+                                 "duration": r["main_duration"], "k_s": r["k_s"], "lens_rel": rels})
+            virtcam_doc = {"src_w": ok[0]["width"], "src_h": ok[0]["height"],
+                           "lenses": ok[0]["calibration"][0]["lenses"] if ok[0]["calibration"] else [],
+                           "segments": segments}
+            print(f"[virtcam] perspective view over {len(segments)} raw master(s) "
+                  f"(equidistant fisheye, fixed {vc_mod.FOV_DEG:.0f} deg FOV)")
     for m in metas:  # disclose each log's per-channel offsets (None = channel omitted for that file)
         c = cal.get(m["file"], {})
         m["bank_offset_deg"] = c.get("bank")
@@ -784,6 +799,8 @@ def process_run(run_dir):
     }
     if camera:  # measured attitude series (content-axis) — both mirrors read it at the playhead when present
         doc["camera"] = camera
+    if virtcam_doc:  # raw fisheye masters + pairing: both surfaces render the pilot-steered perspective view
+        doc["virtcam"] = virtcam_doc
     out_path = os.path.join(run_dir, "gps_track.json")
     write_json(out_path, doc)
     print(f"[gps] {len(points)} aligned fixes (clock shift {shift:+.1f}s; {before} before recording start, {after} after footage end dropped) -> {out_path}")

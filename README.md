@@ -6,7 +6,9 @@ camera gauges are never read. This tool aligns that track log to the camera's cl
 then you fine-tune), floats an interactive HUD over the whole stitched timeline in the browser, and once you
 confirm the alignment it burns the SAME HUD into deterministic takeoff / landing / cruise highlights. When
 the run folder also holds raw Insta360 masters (`.insv`), their embedded IMU becomes MEASURED bank/pitch/g —
-fitted against the track with evidence gates, never assumed.
+fitted against the track with evidence gates, never assumed — and their dual fisheye video becomes a
+pilot-steered PERSPECTIVE picture-in-picture: one fixed-FOV view that only orients (never zooms), looking
+wherever you point it.
 
 ## Screenshots
 
@@ -29,10 +31,19 @@ flight_video.mp4 (+ more files → stitched full.mp4)   track.csv (ForeFlight lo
         channels: gs_kt · fpm · agl_ft · course_deg · bank/pitch (surface-zeroed, tilt-calibrated) · g_load
                                       │
    (optional) VID_*.insv raw master:  │ trailer → IMU @ ~1 kHz → block-mean 10 Hz, cached per file
-        footage↔footage sync against its PAIRED main segment (same estimator as auto-align) places the
-        chip's readings on the SAME content axis; bank/pitch/g FITTED (up-axis from at-rest gravity,
-        polarity from which way the gyro tracks turn rate, forward azimuth scanned 5°-wise) and gated —
-        below r=0.6 nothing ships and the derived channels simply stay as they are
+         footage↔footage sync against its PAIRED main segment (same estimator as auto-align) places the
+         chip's readings on the SAME content axis; bank/pitch/g FITTED (up-axis from at-rest gravity,
+         polarity from which way the gyro tracks turn rate, forward azimuth scanned 5°-wise) and gated —
+         below r=0.6 nothing ships and the derived channels simply stay as they are
+                                      │
+                                      ▼
+   (optional, same .insv) perspective PiP: each master stream-copies into per-lens mp4s; a fixed-FOV
+         pinhole view (mild barrel) is warped out of the two ~182° fisheye tracks — equidistant radial
+         model CONFIRMED by landmark triangulation — oriented by the pilot's look direction (yaw/pitch
+         degrees right/up of the nose). Body-fixed like a real mounted camera: the PiP horizon banks
+         with the aircraft. The ~11° lens-axis tilt off exact collinearity is accepted and disclosed —
+         you steer around it; nothing is guessed about which lens looks where (forward over the cowl,
+         aft into the cabin — verified on real frames)
                                       │
                                       ▼
         FULL FOOTAGE plays in the browser with the LIVE HUD floating on top — never burned.
@@ -41,10 +52,16 @@ flight_video.mp4 (+ more files → stitched full.mp4)   track.csv (ForeFlight lo
         path; real runways as white strokes with small designators on each threshold's outside
         edge; airport IDENT label; red/white compass rose — no grid. The airplane glyph is a low-poly
         3D model shaded by which way its faces point. Cards: AGL/MSL/GS/VS/BANK/PITCH/G + h:mm:ss clock.
+        Upper-right (raw masters only): the perspective PiP as a picture-frame square — rounded corners,
+        drop shadow — strictly under 1/3 of the frame width; pick fwd/left/right/aft or drag it to look
+        around; the browser mirrors the burn warp exactly (same shader math, manual bilinear, identical
+        texel-center convention).
                                       │
-                                      ▼  ("Apply & re-analyze" persists your offset)
+                                      ▼  ("Apply & re-analyze" persists your offset + PiP direction)
         highlights: liftoff/touchdown (Schmitt surface flag) + level airborne stretches DETECTED from
-        the aligned track → those windows burned with the identical HUD into short clips
+        the aligned track → those windows burned with the identical HUD — PiP included, decoded from the
+        PAIRED raw segment shifted by the measured footage↔footage offset K, so PiP content and main
+        footage are the same instants
 ```
 
 The full footage is **never** re-encoded or burned — it plays under the interactive web HUD. Burning only
@@ -75,14 +92,15 @@ python serve.py            # open http://<this machine>:<port> — pick clips, a
 …or use the CLI directly:
 
 ```
-python main.py <flight_video.mp4|.insv> [more files ...] [--run-name NAME] [--offset 12.5] [--tail 180] [--head 60]
+python main.py <flight_video.mp4|.insv> [more files ...] [--run-name NAME] [--offset 12.5] [--tail 180] [--head 60] [--zoom 1] [--pip-yaw 0] [--pip-pitch 0]
 ```
 
 Drop the ForeFlight export into `<run_dir>/track*.csv` (the picker copies it in automatically when it
 sits next to a selected clip). Without a persisted offset the pipeline auto-aligns and says so; the
 alignment card in the browser then fine-tunes live (every fix carries `raw_t`, so nudging shifts every
 HUD instantly) and persists only when you press Apply — which is also what unlocks burning the
-highlight clips.
+highlight clips. The PiP look direction (`--pip-yaw`/`--pip-pitch`, or drag/presets in the browser) is
+likewise live first and persisted only on Apply.
 
 ## Honest data, everywhere
 
@@ -94,6 +112,10 @@ highlight clips.
   which way the gyro tracks turn rate, forward azimuth scanned against the run's pitch reference — both
   correlations must clear r=0.6 or NOTHING ships (the disclosed note says so). Bank is never fitted from
   accel tilt (coordinated-turn physics forbids it): it is atan(measured turn rate × speed / g), same as derived.
+- The PiP warp uses the equidistant fisheye model CONFIRMED by landmark triangulation (a tail number visible in
+  both lenses sums to 168.5° off-axis under equidistant vs 141° under orthographic). Which lens looks where is
+  verified on real frames, not guessed; the residual ~11° axis tilt off exact collinearity is disclosed and
+  steered around — never silently corrected. The virtual camera NEVER zooms: one fixed FOV for the whole clip.
 - No-fix sentinel altitudes are dropped and counted; channels blank out when coverage lapses >5 s — never invented.
 - Runway geometry comes from the real OurAirports dataset (TRUE bearings), cached per run as `field.json`.
 
@@ -108,10 +130,11 @@ aerotrackhud/gps.py       parse + auto-align + channels (authoritative instrumen
 aerotrackhud/insv.py      .insv trailer/offset-table parser → IMU samples + lens calibration (serials never parsed out)
 aerotrackhud/camera.py    raw-master pairing (footage↔footage sync) + placed, cached IMU on the content axis
 aerotrackhud/attitude.py  camera-IMU attitude fit: gates, polarity, azimuth scan → measured bank/pitch/g series
+aerotrackhud/virtcam.py   dual-fisheye → fixed-FOV perspective warp (equidistant + barrel) + per-lens mp4 extraction
 aerotrackhud/field.py     airport/runway lookup     aerotrackhud/terrain.py  per-fix ground height
-aerotrackhud/overlay.py   HUD geometry + highlight burn-in
+aerotrackhud/overlay.py   HUD geometry + highlight burn-in (cards band, chase panel, PiP picture-frame)
 aerotrackhud/highlights.py deterministic event detection
-web/src/App.jsx       SPA — mirrors overlay.py's geometry exactly (parity-tested <1e-6 px)
+web/src/App.jsx       SPA — mirrors overlay.py's geometry AND the virtcam warp (fragment shader) exactly (parity-tested <1e-6 px)
 ```
 
 ## Trust model
