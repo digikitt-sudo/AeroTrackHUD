@@ -4,7 +4,7 @@ The whole product is: align the pilot's GPS track log to the footage clock, floa
 the full footage in the browser, and (once the alignment is confirmed) burn it into takeoff/landing/
 cruise highlights. What a run needs from the PILOT is only the camera-clock offset (None = auto-align
 it yourself; persisting one unlocks burning) plus the trail windows + zoom and — on runs with raw masters —
-the perspective PiP look direction: nothing else. Field
+the perspective PiP look direction, zoom, canvas aspect and cross-source time sync: nothing else. Field
 elevation is NOT configured anymore: the same cached OurAirports lookup that supplies runway geometry
 (field.json) carries the airport elevation, so AGL grounds itself with zero pilot input.
 """
@@ -33,6 +33,12 @@ class RunConfig:
     pip_yaw_deg: float = 0.0    # perspective PiP look direction, degrees RIGHT of the nose (body-fixed —
                                 # only meaningful when the run carries raw .insv masters; 0/0 = straight ahead)
     pip_pitch_deg: float = 0.0  # ...and degrees UP of the horizon along the body axis
+    pip_zoom: float = 1.0       # perspective PiP zoom multiplier on BOTH axes (1.0 = design FOV as built)
+    pip_aspect: float = 1.0     # perspective canvas aspect ratio w/h — the pilot picks 1 / 4:3 / 16:9 and the
+                                # view widens at the SAME focal, exactly like swapping a lens housing
+    pip_sync_s: float = 0.0     # fine time adjust between the two video sources (seconds): overlap content
+                                # must land at the same instant on both decoded tracks — the pilot nudges this
+                                # until shared features move in step across the seam
 
 
 def save_run_config(run_dir: str, cfg: RunConfig) -> str:

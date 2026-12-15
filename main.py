@@ -4,13 +4,15 @@
 Usage:
     python main.py <flight_video.mp4|.insv> [more files ...] [--run-name NAME]
                    [--offset 12.5] [--tail 180] [--head 60] [--zoom 1]
-                   [--pip-yaw 0] [--pip-pitch 0]
+                   [--pip-yaw 0] [--pip-pitch 0] [--pip-zoom 1] [--pip-aspect 1] [--pip-sync 0]
 
 Multiple MAIN (mp4) inputs are stitched into ONE continuous timeline (segment offsets accumulate) —
 e.g. a flight recorded across two split files. Raw .insv masters may ride along: they are never stitched,
 their embedded IMU becomes measured bank/pitch/g once attitude.fit gates pass (paired to the mains by clip
 order), and their dual-fisheye video becomes the pilot-steered perspective PiP (--pip-yaw/--pip-pitch =
-degrees right/up of the nose to look; body-fixed like a real mounted camera). The pilot's ForeFlight track
+degrees right/up of the nose to look; --pip-zoom magnifies; --pip-aspect widens at fixed focal; body-fixed
+like a real mounted camera — the lens mounts themselves are MEASURED from the footage, and --pip-sync fine-
+adjusts time between the two sources). The pilot's ForeFlight track
 log must be in the run dir as track*.csv before the pipeline runs (drop it in, then re-run). Ground height
 is NOT a flag: terrain sampled along the flown path grounds AGL, falling back to the looked-up airport elevation.
 
@@ -37,6 +39,9 @@ def main(argv=None):
     parser.add_argument("--zoom", type=float, default=None, help="Panel view scale multiplier on both px/m scales (default 1)")
     parser.add_argument("--pip-yaw", dest="pip_yaw", type=float, default=None, help="Perspective PiP look direction: degrees RIGHT of the nose (runs with raw .insv masters; default 0 = straight ahead)")
     parser.add_argument("--pip-pitch", dest="pip_pitch", type=float, default=None, help="Perspective PiP look direction: degrees UP of the body horizon (default 0)")
+    parser.add_argument("--pip-zoom", dest="pip_zoom", type=float, default=None, help="Perspective PiP zoom multiplier on both axes (default 1; >1 magnifies)")
+    parser.add_argument("--pip-aspect", dest="pip_aspect", type=float, default=None, help="Perspective PiP canvas aspect w/h (default 1; presets: 1.333 = 4:3, 1.778 = 16:9) — widens the view at the SAME focal")
+    parser.add_argument("--pip-sync", dest="pip_sync", type=float, default=None, help="Fine time adjust between the main footage and the raw fisheye source in seconds (default 0): shared content must land in step across the seam")
     args = parser.parse_args(argv)
 
     for v in args.video:
@@ -62,6 +67,12 @@ def main(argv=None):
         cfg.pip_yaw_deg = args.pip_yaw
     if args.pip_pitch is not None:
         cfg.pip_pitch_deg = args.pip_pitch
+    if args.pip_zoom is not None:
+        cfg.pip_zoom = args.pip_zoom
+    if args.pip_aspect is not None:
+        cfg.pip_aspect = args.pip_aspect
+    if args.pip_sync is not None:
+        cfg.pip_sync_s = args.pip_sync
     save_run_config(run_dir, cfg)
     print(f"Per-run config -> {os.path.join(run_dir, 'config.json')}")
 

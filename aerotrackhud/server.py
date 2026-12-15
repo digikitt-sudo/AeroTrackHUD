@@ -21,7 +21,7 @@ import shutil
 import subprocess
 import uuid
 
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Body, FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -391,8 +391,9 @@ async def api_settings(name: str, request: Request):
     instantly as you type — watch the footage until the HUD matches what is visibly on screen, THEN
     apply here. `offset_s` = camera clock error (positive = camera ran FAST); tail/head = seconds of
     flown track kept BEHIND / future path shown AHEAD; pip_yaw_deg/pip_pitch_deg = where the perspective
-    PiP looks (degrees right/up of the nose, body-fixed — runs with raw masters only). Re-analysis
-    realigns the track and re-burns."""
+    PiP looks (degrees right/up of the nose, body-fixed — runs with raw masters only), pip_zoom magnifies
+    both axes, pip_aspect widens the canvas at fixed focal, pip_sync_s fine-adjusts time between the two
+    sources. Re-analysis realigns the track and re-burns."""
     run_dir = _run_dir(name)
     body = await request.json()
     try:
@@ -400,6 +401,8 @@ async def api_settings(name: str, request: Request):
         tail_s, head_s = float(body.get("tail_s")), float(body.get("head_s"))
         zoom = float(body.get("zoom", 1.0))
         pip_yaw, pip_pitch = float(body.get("pip_yaw_deg", 0.0)), float(body.get("pip_pitch_deg", 0.0))
+        pip_zoom, pip_aspect = float(body.get("pip_zoom", 1.0)), float(body.get("pip_aspect", 1.0))
+        pip_sync = float(body.get("pip_sync_s", 0.0))
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="offset_s, tail_s and head_s must be numbers (seconds); zoom a number")
     if not (5.0 <= tail_s <= 3600.0) or not (5.0 <= head_s <= 3600.0):
@@ -408,16 +411,74 @@ async def api_settings(name: str, request: Request):
         raise HTTPException(status_code=400, detail="zoom must be between 0.25 and 4")
     if not (-180.0 <= pip_yaw <= 180.0) or not (-90.0 <= pip_pitch <= 90.0):
         raise HTTPException(status_code=400, detail="PiP look direction must stay within yaw ±180° / pitch ±90°")
+    if not (0.25 <= pip_zoom <= 4.0):
+        raise HTTPException(status_code=400, detail="pip_zoom must be between 0.25 and 4")
+    if not (0.5 <= pip_aspect <= 3.0):
+        raise HTTPException(status_code=400, detail="pip_aspect must be a w/h ratio between 0.5 and 3")
+    if abs(pip_sync) > 10.0:
+        raise HTTPException(status_code=400, detail="pip_sync_s must stay within ±10 seconds")
     cfg_path = os.path.join(run_dir, "config.json")
     if not os.path.exists(cfg_path):
         raise HTTPException(status_code=409, detail=f"Run '{name}' has no config to update")
     cfg = load_run_config(run_dir)
     cfg.gps_offset_s, cfg.tail_s, cfg.head_s, cfg.zoom = offset_s, tail_s, head_s, zoom
     cfg.pip_yaw_deg, cfg.pip_pitch_deg = pip_yaw, pip_pitch
+    cfg.pip_zoom, cfg.pip_aspect, cfg.pip_sync_s = pip_zoom, pip_aspect, pip_sync
     save_run_config(run_dir, cfg)
     job_manager.enqueue(run_dir)
     return {"ok": True, "offset_s": offset_s, "tail_s": tail_s, "head_s": head_s, "zoom": zoom,
-            "pip_yaw_deg": pip_yaw, "pip_pitch_deg": pip_pitch}
+            "pip_yaw_deg": pip_yaw, "pip_pitch_deg": pip_pitch, "pip_zoom": pip_zoom,
+            "pip_aspect": pip_aspect, "pip_sync_s": pip_sync}
+
+
+@app.post("/api/runs/{name}/pip_calib")
+def api_pip_calib(name: str, payload: dict = Body(...)):
+    """MEASURE the real lens mount from footage at ONE pilot-chosen instant (synced body — runs in the
+    threadpool; decoding + correlation takes tens of seconds and must not block the event loop).
+
+    Body {"t": <stitched-timeline seconds>}: the raw segment paired to that stretch is decoded at
+    p = t − main_offset + k_s + pip_sync_s (exactly where the browser seeks its PiP textures), both fisheye
+    disks are unwrapped and correlated, and on success the measured bases REPLACE the guessed ones in
+    gps_track.json. Burned clips then carry a stale mount, so their burned-markers clear and the run is
+    re-analyzed — every window re-renders against the measured geometry. Honest refusal (weak overlap
+    texture) changes nothing and says why."""
+    try:
+        t = float(payload.get("t"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="t must be a number (stitched-timeline seconds)")
+    run_dir = _run_dir(name)
+    gdoc = load_gps(run_dir)
+    vcfg = (gdoc or {}).get("virtcam") or {}
+    if not vcfg.get("lenses"):
+        raise HTTPException(status_code=409, detail=f"Run '{name}' has no virtual-camera setup to calibrate")
+    seg = next((s for s in vcfg["segments"]
+                if float(s["main_offset"]) <= t <= float(s["main_offset"]) + float(s["duration"])), None)
+    if not seg:
+        raise HTTPException(status_code=400, detail=f"t={t}s sits outside every raw master's coverage — pick a moment the PiP can actually show")
+    cfg = load_run_config(run_dir)
+    from . import virtcam as vc_mod
+    src_w, src_h = int(vcfg["src_w"]), int(vcfg["src_h"])
+    p = t - float(seg["main_offset"]) + float(seg["k_s"]) + float(cfg.pip_sync_s)
+    try:
+        res = vc_mod.calibrate_mount(vc_mod.decode_frame(seg["raw_source"], p, src_w, src_h),
+                                     src_w, src_h, [{"half_fov_deg": l["half_fov_deg"]} for l in vcfg["lenses"]])
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"calibration decode failed: {e}")
+    if not res.get("ok"):
+        return {"ok": False, "why": res["why"]}
+    for j, l in enumerate(vcfg["lenses"]):  # measured bases replace the guess; gauge stays lens A's frame
+        for k2 in ("axis", "right", "down"):
+            l[k2] = res["lenses"][j][k2]
+    vcfg["mount"] = {"ok": True, "score": res["score"], "cells": res["cells"],
+                     "at": {"raw_source": os.path.basename(seg["raw_source"]), "t_s": t, "p_s": round(p, 1)}}
+    write_json(os.path.join(run_dir, "gps_track.json"), gdoc)
+    hpath = os.path.join(run_dir, "highlights.json")
+    hdoc = _load_json(hpath) or {}
+    for item in hdoc.get("items", []):
+        item.pop("burned", None)  # every burned clip shows the OLD mount -> full re-burn on next pass
+    write_json(hpath, hdoc)
+    job_manager.enqueue(run_dir)
+    return {"ok": True, "score": res["score"], "cells": res["cells"]}
 
 
 @app.post("/api/runs/{name}/highlights")

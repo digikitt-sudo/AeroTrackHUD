@@ -770,11 +770,47 @@ def process_run(run_dir):
                 rels = vc_mod.ensure_lens_streams(r["source"], run_dir)
                 segments.append({"raw_source": r["source"], "main_offset": r["main_offset"],
                                  "duration": r["main_duration"], "k_s": r["k_s"], "lens_rel": rels})
-            virtcam_doc = {"src_w": ok[0]["width"], "src_h": ok[0]["height"],
-                           "lenses": ok[0]["calibration"][0]["lenses"] if ok[0]["calibration"] else [],
-                           "segments": segments}
+            src_w, src_h = int(ok[0]["width"]), int(ok[0]["height"])
+            hfs = [float(l["half_fov_deg"]) for l in (ok[0].get("calibration") or [{}])[0].get("lenses") or []]
+            prev = load_gps(run_dir) or {}
+            plens = ((prev.get("virtcam") or {}).get("lenses")) or []
+            if len(plens) == len(hfs) and all(("axis" in l) for l in plens):
+                lenses_doc = [{"half_fov_deg": float(l["half_fov_deg"]), "axis": l["axis"],
+                               "right": l["right"], "down": l["down"]} for l in plens]
+                mount = {"ok": True, "score": None, "cells": None,
+                        "at": "persisted — an earlier calibration (auto or pilot-triggered) stands through re-analysis"}
+                print("[virtcam] mount basis persisted from earlier calibration")
+            elif len(hfs) == 2:
+                # AUTO mount calibration: one mid-segment frame per raw master, in order, until one passes the
+                # honesty gate. The gauge is lens A's own image frame — that IS the body frame downstream uses.
+                res, at = None, None
+                for r in ok:
+                    p = 0.5 * float(r["main_duration"])
+                    try:
+                        cand = vc_mod.calibrate_mount(vc_mod.decode_frame(r["source"], p, src_w, src_h),
+                                                     src_w, src_h, [{"half_fov_deg": h} for h in hfs])
+                    except Exception as e:  # honest disclosure, never crash the whole run over one bad seek
+                        cand = {"ok": False, "why": f"decode/measure failed: {e}"}
+                    at = {"raw_source": os.path.basename(r["source"]), "p_s": round(p, 1)}
+                    if cand.get("ok"):
+                        res, mount = cand, {"ok": True, "score": cand["score"], "cells": cand["cells"], "at": at}
+                        break
+                if res:
+                    lenses_doc = [{"half_fov_deg": h, **b} for h, b in zip(hfs, res["lenses"])]
+                    print(f"[virtcam] mount MEASURED from footage (normalized cosine {res['score']:.2f} "
+                          f"over {res['cells']} overlap cells) — gauge = lens A's image frame")
+                else:
+                    lenses_doc = [{"half_fov_deg": h, **b} for h, b in zip(hfs, vc_mod.DEFAULT_BASES)]
+                    mount = {"ok": False, "score": None, "cells": None, "at": at}
+                    cal_notes.append("[virtcam] mount NOT calibrated from footage — idealized back-to-back guess "
+                                     "in use, overlap content near the seam will double; re-calibrate at a moment "
+                                     "with real texture in both views")
+            else:
+                lenses_doc = []
+            virtcam_doc = {"src_w": src_w, "src_h": src_h, "lenses": lenses_doc,
+                           "segments": segments, "mount": mount}
             print(f"[virtcam] perspective view over {len(segments)} raw master(s) "
-                  f"(equidistant fisheye, fixed {vc_mod.FOV_DEG:.0f} deg FOV)")
+                  f"(equidistant fisheye, design {vc_mod.FOV_DEG:.0f} deg FOV at zoom x1)")
     for m in metas:  # disclose each log's per-channel offsets (None = channel omitted for that file)
         c = cal.get(m["file"], {})
         m["bank_offset_deg"] = c.get("bank")
