@@ -5,14 +5,17 @@ Usage:
     python main.py <flight_video.mp4|.insv> [more files ...] [--run-name NAME]
                    [--offset 12.5] [--tail 180] [--head 60] [--zoom 1]
                    [--pip-yaw 0] [--pip-pitch 0] [--pip-zoom 1] [--pip-aspect 1] [--pip-sync 0]
+                   [--pip-mount-roll 0] [--pip-mirror / --no-pip-mirror]
 
 Multiple MAIN (mp4) inputs are stitched into ONE continuous timeline (segment offsets accumulate) —
 e.g. a flight recorded across two split files. Raw .insv masters may ride along: they are never stitched,
 their embedded IMU becomes measured bank/pitch/g once attitude.fit gates pass (paired to the mains by clip
 order), and their dual-fisheye video becomes the pilot-steered perspective PiP (--pip-yaw/--pip-pitch =
 degrees right/up of the nose to look; --pip-zoom magnifies; --pip-aspect widens at fixed focal; body-fixed
-like a real mounted camera — the lens mounts themselves are MEASURED from the footage, and --pip-sync fine-
-adjusts time between the two sources). The pilot's ForeFlight track
+like a real mounted camera — the lens mounts themselves are NOT measurable from this footage (the lenses
+share only a ~0.2° band), so --pip-mount-roll rotates the aft basis about its own axis and --pip-mirror
+flips its storage chirality, exactly like the browser knobs; --pip-sync fine-adjusts time between the two
+sources). The pilot's ForeFlight track
 log must be in the run dir as track*.csv before the pipeline runs (drop it in, then re-run). Ground height
 is NOT a flag: terrain sampled along the flown path grounds AGL, falling back to the looked-up airport elevation.
 
@@ -42,6 +45,8 @@ def main(argv=None):
     parser.add_argument("--pip-zoom", dest="pip_zoom", type=float, default=None, help="Perspective PiP zoom multiplier on both axes (default 1; >1 magnifies)")
     parser.add_argument("--pip-aspect", dest="pip_aspect", type=float, default=None, help="Perspective PiP canvas aspect w/h (default 1; presets: 1.333 = 4:3, 1.778 = 16:9) — widens the view at the SAME focal")
     parser.add_argument("--pip-sync", dest="pip_sync", type=float, default=None, help="Fine time adjust between the main footage and the raw fisheye source in seconds (default 0): shared content must land in step across the seam")
+    parser.add_argument("--pip-mount-roll", dest="pip_mount_roll", type=float, default=None, help="Rotate the aft lens's stored frame about its own axis by this many degrees (default 0) — footage cannot measure this mount degree of freedom, so you dial it against real content")
+    parser.add_argument("--pip-mirror", dest="pip_mirror", action=argparse.BooleanOptionalAction, default=None, help="The aft lens track is stored left-right flipped: negate its right vector (fixes content that flows backwards across the seam)")
     args = parser.parse_args(argv)
 
     for v in args.video:
@@ -73,6 +78,10 @@ def main(argv=None):
         cfg.pip_aspect = args.pip_aspect
     if args.pip_sync is not None:
         cfg.pip_sync_s = args.pip_sync
+    if args.pip_mount_roll is not None:
+        cfg.pip_mount_roll_deg = args.pip_mount_roll
+    if args.pip_mirror is not None:
+        cfg.pip_mount_mirrored = args.pip_mirror
     save_run_config(run_dir, cfg)
     print(f"Per-run config -> {os.path.join(run_dir, 'config.json')}")
 

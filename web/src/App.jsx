@@ -494,10 +494,10 @@ const signed = (v, d) => { const s = Number(v).toFixed(d); return Number(s) >= 0
 // right edge ALWAYS lands on the frame margin (design x=1878); canvas adds PAD padding + DX/DY drop-shadow
 // offset and RAD rounded corners; positioned directly below the card band. The fragment shader reproduces
 // virtcam exactly: pinhole ray -> barrel inverse by 48-iteration bisection -> equidistant fisheye projection
-// per lens, lens selected per pixel by hemisphere of that lens's CALIBRATED axis, MANUAL bilinear at integer
-// source positions (NEAREST textures + texel-center convention) so both surfaces sample identical pixels.
-// Lens bases come from the doc — measured off the footage by calibrate_mount (gauge = lens A's own image
-// frame), never guessed once calibration passed.
+// per lens, lens selected per pixel by hemisphere of that lens's axis, MANUAL bilinear at integer source
+// positions (NEAREST textures + texel-center convention) so both surfaces sample identical pixels.
+// Lens bases come from the doc — the idealized back-to-back guess as trimmed by the pilot's Seam roll /
+// Mirror knobs (footage cannot measure those two degrees of freedom; see virtcam.py's docstring).
 
 export const PIP_IMG = 384, PIP_PAD = 6, PIP_DX = 8, PIP_DY = 10, PIP_RAD = 8 // mirrors virtcam.py
 const PIP_FOV = 60.0                            // design FOV at zoom x1 (virtcam.FOV_DEG)
@@ -509,6 +509,19 @@ export const pipLeft = (a) => 1920 - 42 - (PIP_PAD + pipImgW(a))   // ...left: i
 
 // look-direction presets: [yaw deg right of nose, pitch deg up] — body-fixed like a real mounted camera
 export const PIP_VIEWS = { fwd: [0, 0], left: [-90, 0], right: [90, 0], aft: [180, 0] }
+
+// pilot mount edits applied to lens B's stored (idealized) frame: mirror negates its right vector (storage
+// chirality), THEN roll rotates the pair about the lens axis. Apply persists these knob VALUES as config
+// (pip_mount_roll_deg / pip_mount_mirrored); virtcam.mount_basis applies the identical transform at burn
+// time, so live preview and burned clips can never diverge.
+export function mountBasis(b, rollDeg, mirrored) {
+  const r0 = mirrored ? b.right.map((x) => -x) : b.right.slice()
+  const d0 = b.down.slice()
+  const t = (rollDeg * Math.PI) / 180, c = Math.cos(t), s = Math.sin(t)
+  return { ...b,
+           right: r0.map((x, i) => c * x + s * d0[i]),
+           down: d0.map((x, i) => -s * x + c * r0[i]) }
+}
 
 // mirror of virtcam.view_basis: axes of the virtual camera in body coords (F,R,D), right = cross(axis, up)
 function viewBasis(yawDeg, pitchDeg) {
@@ -524,7 +537,7 @@ const PIP_VS = `attribute vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 
 const PIP_FS = `precision highp float;
 uniform sampler2D uTA, uTB; uniform vec2 uRes, uSrc; uniform vec4 uImg, uSh;
 uniform float uRad, uBw, uTx, uTy; uniform vec3 uAxis, uRight, uDown; uniform vec2 uFdec;
-uniform vec3 uAx0, uRt0, uDn0, uAx1, uRt1, uDn1;   // the two lens bases (calibrated) in body coords
+uniform vec3 uAx0, uRt0, uDn0, uAx1, uRt1, uDn1;   // the two lens bases (pilot-set) in body coords
 const float K2 = -0.06;                       // mirrors virtcam.K2 (bisection below solves rd = r(1+K2r^2))
 float cover(vec2 p, vec4 box, float r){       // rounded-rect coverage, ~1px AA edge (PIL: SS raster + Lanczos)
   vec2 q = abs(p - 0.5*(box.xy+box.zw)) - (0.5*(box.zw-box.xy) - r);
@@ -606,7 +619,7 @@ function VirtPip({ vref, name, vc, pip, onSteer }) {
     dirtyRef.current = true
   }, [])
 
-  useEffect(() => { dirtyRef.current = true }, [pip.yaw, pip.pitch, pip.zoom, pip.aspect, pip.sync]) // live knobs
+  useEffect(() => { dirtyRef.current = true }, [pip.yaw, pip.pitch, pip.zoom, pip.aspect, pip.sync, vc]) // live knobs + pilot mount edits (vc is a fresh object whenever they move)
 
   function tick() {
     const v = vref.current, a = aRef.current, b = bRef.current, cv = canvasRef.current
@@ -712,7 +725,7 @@ function VirtPip({ vref, name, vc, pip, onSteer }) {
   )
 }
 
-function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview, onPreviewDone, pip, onPip, onCalibrated }) {
+function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, preview, onPreviewDone, pip, onPip, mount, onMount }) {
   const tlRef = useRef(0) // last playhead position (global stitched seconds)
   const dragRef = useRef(null) // pointer-drag origin while steering the camera
   // LIVE clock alignment: display time of each fix = raw_t + current estimate — no re-analysis needed.
@@ -735,17 +748,6 @@ function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview,
   const VIEWS = { auto: null, chase: { rot: 0, dep: 25 }, top: { rot: 0, dep: 90 }, left: { rot: 90, dep: 15 }, right: { rot: -90, dep: 15 } }
   const [mode, setMode] = useState('auto') // '' once the pilot drags (custom angle)
   const [cam, setCam] = useState(null)
-  const [cal, setCal] = useState(null) // {busy, msg} for the pilot-triggered mount calibration (raw masters only)
-
-  async function doCalib() {
-    if (!gps.virtcam || cal?.busy) return
-    setCal({ busy: true, msg: '' })
-    try {
-      const r = await postJSON(`/api/runs/${encodeURIComponent(name)}/pip_calib`, { t: tlRef.current || 0 })
-      if (r.ok) onCalibrated() // measured bases persisted + re-analysis queued — the poll takes over from here
-      else setCal({ busy: false, msg: `Mount calibration refused: ${r.why}` })
-    } catch (e) { setCal({ busy: false, msg: String(e) }) }
-  }
 
   function tick() {
     const v = vref.current
@@ -888,7 +890,7 @@ function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview,
         onPointerCancel={() => { dragRef.current = null }}
       />
       {/* perspective PiP over the raw dual-fisheye master (live; Apply persists) */}
-      {gps.virtcam && <VirtPip vref={vref} name={name} vc={gps.virtcam} pip={pip} onSteer={(y, p) => onPip({ yaw: y, pitch: p })} />}
+      {vc && <VirtPip vref={vref} name={name} vc={vc} pip={pip} onSteer={(y, p) => onPip({ yaw: y, pitch: p })} />}
     </div>
     {/* controls BELOW the footage — presets + knobs; they never overlap the HUD they control */}
     <div className="ctrls">
@@ -897,7 +899,7 @@ function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview,
           <button key={m} className={mode === m ? 'on' : ''} onClick={() => { setMode(m); setCam(VIEWS[m]); }}>{lab}</button>
         ))}
       </div>
-      {gps.virtcam && (<>
+      {vc && (<>
         <div className="btnrow" role="group" aria-label="perspective look">
           {Object.entries(PIP_VIEWS).map(([m, [y, p]]) => (
             <button key={m} className={pip.yaw === y && pip.pitch === p ? 'on' : ''} onClick={() => onPip({ yaw: y, pitch: p })}>{m}</button>
@@ -905,9 +907,9 @@ function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview,
         </div>
         <label className="field"><span>PiP zoom ×</span>
           <div className="stepper">
-            <button disabled={cal?.busy} onClick={() => onPip({ zoom: Math.min(4, Math.max(0.25, +(pip.zoom - 0.25).toFixed(2))) })}>−</button>
+            <button onClick={() => onPip({ zoom: Math.min(4, Math.max(0.25, +(pip.zoom - 0.25).toFixed(2))) })}>−</button>
             <input type="number" min="0.25" max="4" step="any" value={pip.zoom} onChange={(e) => onPip({ zoom: Number(e.target.value) })} />
-            <button disabled={cal?.busy} onClick={() => onPip({ zoom: Math.min(4, Math.max(0.25, +(pip.zoom + 0.25).toFixed(2))) })}>+</button>
+            <button onClick={() => onPip({ zoom: Math.min(4, Math.max(0.25, +(pip.zoom + 0.25).toFixed(2))) })}>+</button>
           </div>
         </label>
         <div className="btnrow" role="group" aria-label="PiP aspect">
@@ -917,15 +919,21 @@ function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview,
         </div>
         <label className="field"><span>PiP sync (s)</span>
           <div className="stepper">
-            <button disabled={cal?.busy} onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync - 0.25).toFixed(2))) })}>−</button>
+            <button onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync - 0.25).toFixed(2))) })}>−</button>
             <input type="number" min="-10" max="10" step="any" value={pip.sync} onChange={(e) => onPip({ sync: Number(e.target.value) })} />
-            <button disabled={cal?.busy} onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync + 0.25).toFixed(2))) })}>+</button>
+            <button onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync + 0.25).toFixed(2))) })}>+</button>
           </div>
         </label>
-        <button className="primary" style={{ marginTop: 0 }} disabled={cal?.busy} title="Measure the real lens mount from the footage at the playhead (re-burns every clip)" onClick={doCalib}>
-          {cal?.busy ? '⏳ Measuring mount…' : '🎯 Calibrate mount here'}
-        </button>
-        {cal && !cal.busy && cal.msg && <span className="kv">{cal.msg}</span>}
+        {/* the two mount degrees of freedom footage CANNOT reveal (razor-thin lens overlap): roll about the
+            aft axis + storage chirality — pilot-set, live here, persisted by Apply (see virtcam.py) */}
+        <label className="field"><span>Seam roll (°)</span>
+          <div className="stepper">
+            <button onClick={() => onMount({ roll: +(mount.roll - 5).toFixed(1) })}>−</button>
+            <input type="number" step="any" value={mount.roll} onChange={(e) => onMount({ roll: Number(e.target.value) })} />
+            <button onClick={() => onMount({ roll: +(mount.roll + 5).toFixed(1) })}>+</button>
+          </div>
+        </label>
+        <button className={mount.mirrored ? 'on' : ''} title="The aft lens is stored left-right flipped — negate its right vector (fixes content that flows backwards across the seam)" onClick={() => onMount({ mirrored: !mount.mirrored })}>Mirror aft lens</button>
       </>)}
     </div>
     </>
@@ -968,6 +976,7 @@ function RunDetail({ name, back }) {
   const [headV, setHeadV] = useState(null)
   const [zoomV, setZoomV] = useState(null)
   const [pipV, setPipV] = useState(null) // perspective PiP knobs {yaw,pitch,zoom,aspect,sync} (live; Apply persists)
+  const [mountV, setMountV] = useState(null) // pilot lens-B mount edits {roll, mirrored} (live; Apply persists)
   const offCur = offV ?? cfg?.gps_offset_s ?? detail?.gps?.clock?.offset_s ?? 0
   const tailCur = tailV ?? cfg?.tail_s ?? TAIL_S
   const headCur = headV ?? cfg?.head_s ?? HEAD_S
@@ -975,11 +984,19 @@ function RunDetail({ name, back }) {
   const pipCur = { yaw: pipV?.yaw ?? cfg?.pip_yaw_deg ?? 0, pitch: pipV?.pitch ?? cfg?.pip_pitch_deg ?? 0,
                    zoom: pipV?.zoom ?? cfg?.pip_zoom ?? 1, aspect: pipV?.aspect ?? cfg?.pip_aspect ?? 1,
                    sync: pipV?.sync ?? cfg?.pip_sync_s ?? 0 }
+  const mountCur = { roll: mountV?.roll ?? cfg?.pip_mount_roll_deg ?? 0, mirrored: mountV?.mirrored ?? !!cfg?.pip_mount_mirrored }
+  // effective virtcam doc: the pilot's live roll/mirror knobs applied to lens B's stored (idealized) basis —
+  // identical math to virtcam.mount_basis at burn time, so preview and burned clips can never diverge.
+  const vcEff = useMemo(() => {
+    const v = detail?.gps?.virtcam
+    if (!v) return null
+    return { ...v, lenses: [v.lenses[0], mountBasis(v.lenses[1], mountCur.roll, mountCur.mirrored)] }
+  }, [detail, mountCur.roll, mountCur.mirrored])
 
   async function applySettings() {
     try {
-      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur), pip_yaw_deg: Number(pipCur.yaw), pip_pitch_deg: Number(pipCur.pitch), pip_zoom: Number(pipCur.zoom), pip_aspect: Number(pipCur.aspect), pip_sync_s: Number(pipCur.sync) })
-      setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null)
+      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur), pip_yaw_deg: Number(pipCur.yaw), pip_pitch_deg: Number(pipCur.pitch), pip_zoom: Number(pipCur.zoom), pip_aspect: Number(pipCur.aspect), pip_sync_s: Number(pipCur.sync), pip_mount_roll_deg: Number(mountCur.roll), pip_mount_mirrored: !!mountCur.mirrored })
+      setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null); setMountV(null)
       setDetail(null) // re-analysis started -> clear so the poll effect tracks the new job
       setReload((r) => r + 1)
     } catch (e) { setErr(String(e)) }
@@ -1037,9 +1054,9 @@ function RunDetail({ name, back }) {
       {gps && detail.full && (
         <div className="clip-card" style={{ borderLeftColor: '#f97316' }}>
           <h3 style={{ marginTop: 0 }}>🎬 Full footage — live HUD</h3>
-          <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} pip={pipCur} onPip={(patch) => setPipV({ ...pipCur, ...patch })} onCalibrated={() => { setDetail(null); setReload((r) => r + 1) }} />
+          <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} vc={vcEff} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} pip={pipCur} onPip={(patch) => setPipV({ ...pipCur, ...patch })} mount={mountCur} onMount={(patch) => setMountV({ ...mountCur, ...patch })} />
           <p className="hint" style={{ margin: '6px 0 0' }}>
-            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the row BELOW the footage: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources — Apply persists these and burns them in. If overlap content still doubles at the seam, park the playhead somewhere with real texture and hit Calibrate mount here.</p>
+            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the row BELOW the footage: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources. If overlap content still doubles at the seam, nudge Seam roll or toggle Mirror aft lens — footage cannot measure those two mount degrees of freedom (the lenses share only a ~0.2° band), so they are yours to dial against real content. Apply persists everything and re-burns.</p>
           <div className="settings">
             <label className="field"><span>Clock offset (s)</span>
               <div className="stepper">

@@ -772,39 +772,16 @@ def process_run(run_dir):
                                  "duration": r["main_duration"], "k_s": r["k_s"], "lens_rel": rels})
             src_w, src_h = int(ok[0]["width"]), int(ok[0]["height"])
             hfs = [float(l["half_fov_deg"]) for l in (ok[0].get("calibration") or [{}])[0].get("lenses") or []]
-            prev = load_gps(run_dir) or {}
-            plens = ((prev.get("virtcam") or {}).get("lenses")) or []
-            if len(plens) == len(hfs) and all(("axis" in l) for l in plens):
-                lenses_doc = [{"half_fov_deg": float(l["half_fov_deg"]), "axis": l["axis"],
-                               "right": l["right"], "down": l["down"]} for l in plens]
-                mount = {"ok": True, "score": None, "cells": None,
-                        "at": "persisted — an earlier calibration (auto or pilot-triggered) stands through re-analysis"}
-                print("[virtcam] mount basis persisted from earlier calibration")
-            elif len(hfs) == 2:
-                # AUTO mount calibration: one mid-segment frame per raw master, in order, until one passes the
-                # honesty gate. The gauge is lens A's own image frame — that IS the body frame downstream uses.
-                res, at = None, None
-                for r in ok:
-                    p = 0.5 * float(r["main_duration"])
-                    try:
-                        cand = vc_mod.calibrate_mount(vc_mod.decode_frame(r["source"], p, src_w, src_h),
-                                                     src_w, src_h, [{"half_fov_deg": h} for h in hfs])
-                    except Exception as e:  # honest disclosure, never crash the whole run over one bad seek
-                        cand = {"ok": False, "why": f"decode/measure failed: {e}"}
-                    at = {"raw_source": os.path.basename(r["source"]), "p_s": round(p, 1)}
-                    if cand.get("ok"):
-                        res, mount = cand, {"ok": True, "score": cand["score"], "cells": cand["cells"], "at": at}
-                        break
-                if res:
-                    lenses_doc = [{"half_fov_deg": h, **b} for h, b in zip(hfs, res["lenses"])]
-                    print(f"[virtcam] mount MEASURED from footage (normalized cosine {res['score']:.2f} "
-                          f"over {res['cells']} overlap cells) — gauge = lens A's image frame")
-                else:
-                    lenses_doc = [{"half_fov_deg": h, **b} for h, b in zip(hfs, vc_mod.DEFAULT_BASES)]
-                    mount = {"ok": False, "score": None, "cells": None, "at": at}
-                    cal_notes.append("[virtcam] mount NOT calibrated from footage — idealized back-to-back guess "
-                                     "in use, overlap content near the seam will double; re-calibrate at a moment "
-                                     "with real texture in both views")
+            # The mount is NOT measurable here and that is a FACT about this footage, not a bug to chase:
+            # both half-FOVs sit at ~90° with opposed axes, so the lenses share only a ~0.2° band — far too
+            # little shared content to pin lens B's roll or storage chirality (correlation fits wandered 15+
+            # degrees frame to frame on real data). The idealized back-to-back guess IS the model; what footage
+            # cannot reveal, the pilot trims with the Seam roll / Mirror config knobs — mount_basis() applies
+            # them at use time (burn + browser), so these stored bases stay exactly DEFAULT_BASES.
+            if len(hfs) == 2:
+                lenses_doc = [{"half_fov_deg": h, **b} for h, b in zip(hfs, vc_mod.DEFAULT_BASES)]
+                mount = {"ok": False, "note": "idealized back-to-back guess — trim Seam roll / Mirror below "
+                                              "the footage if overlap content doubles at the seam"}
             else:
                 lenses_doc = []
             virtcam_doc = {"src_w": src_w, "src_h": src_h, "lenses": lenses_doc,

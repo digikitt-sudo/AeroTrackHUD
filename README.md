@@ -7,8 +7,9 @@ then you fine-tune), floats an interactive HUD over the whole stitched timeline 
 confirm the alignment it burns the SAME HUD into deterministic takeoff / landing / cruise highlights. When
 the run folder also holds raw Insta360 masters (`.insv`), their embedded IMU becomes MEASURED bank/pitch/g —
 fitted against the track with evidence gates, never assumed — and their dual fisheye video becomes a
-pilot-steered PERSPECTIVE picture-in-picture whose real lens mounts are MEASURED off the footage itself
-(so content shared by both lenses renders ONCE across the seam), steerable, zoomable and resizable live.
+pilot-steered PERSPECTIVE picture-in-picture steerable, zoomable and resizable live; its two mount degrees
+of freedom footage CANNOT reveal (aft-lens roll, storage mirror) are pilot-set knobs, so content shared by
+both lenses renders ONCE across the seam once you've trimmed them.
 
 ## Screenshots
 
@@ -40,12 +41,12 @@ flight_video.mp4 (+ more files → stitched full.mp4)   track.csv (ForeFlight lo
    (optional, same .insv) perspective PiP: each master stream-copies into per-lens mp4s; a pinhole view
          (mild barrel) is warped out of the two ~182° fisheye tracks — equidistant radial model CONFIRMED
          by landmark triangulation — oriented by the pilot's look direction (yaw/pitch degrees right/up of
-         the nose), magnified and reshaped by live knobs. The lens MOUNTS are MEASURED from the footage:
-         both disks unwrap into polar (off-axis angle x azimuth) tables, A's content SCATTERS onto B's grid
-         under each mount hypothesis, and a normalized-cosine sweep over every integer hypothesis pins lens
-         B down (gauge = lens A's own image frame). Below the honesty gate nothing ships: the idealized
-         back-to-back guess stands and is disclosed. Body-fixed like a real mounted camera: the PiP horizon
-         banks with the aircraft
+         the nose), magnified and reshaped by live knobs. The lens MOUNTS are a MODEL, not a measurement:
+         both half-FOVs sit at ~90° with opposed axes, so the lenses share only a ~0.2° band — far too
+         little shared content to pin aft-lens roll or storage chirality (correlation fits wander 15+ deg
+         frame to frame on real footage). The idealized back-to-back guess is stored; Seam roll and Mirror
+         knobs transform it at use time, identically in burn and shader. Body-fixed like a real mounted
+         camera: the PiP horizon banks with the aircraft
                                       │
                                       ▼
         FULL FOOTAGE plays in the browser with the LIVE HUD floating on top — never burned.
@@ -56,7 +57,7 @@ flight_video.mp4 (+ more files → stitched full.mp4)   track.csv (ForeFlight lo
         3D model shaded by which way its faces point. Cards: AGL/MSL/GS/VS/BANK/PITCH/G + h:mm:ss clock.
         Upper-right (raw masters only): the perspective PiP as a picture-frame rectangle — rounded corners,
         drop shadow — strictly under 1/3 of the frame width; ALL controls (panel-view presets, look presets,
-        PiP zoom / aspect / cross-source time sync, mount recalibration at the playhead) live in a row BELOW
+        PiP zoom / aspect / cross-source time sync, seam-roll / mirror mount knobs) live in a row BELOW
         the footage — nothing floats over the HUD. The browser mirrors the burn warp exactly (same shader
         math, manual bilinear, identical texel-center convention).
                                       │
@@ -102,10 +103,10 @@ Drop the ForeFlight export into `<run_dir>/track*.csv` (the picker copies it in 
 sits next to a selected clip). Without a persisted offset the pipeline auto-aligns and says so; the
 alignment card in the browser then fine-tunes live (every fix carries `raw_t`, so nudging shifts every
 HUD instantly) and persists only when you press Apply — which is also what unlocks burning the
-highlight clips. The PiP knobs (look direction, zoom, canvas aspect, cross-source sync — drag/presets/
-steppers in the browser) are likewise live first and persisted only on Apply; mount calibration runs
-AUTOMATICALLY during analysis at a mid-flight frame per raw master, and the Calibrate button re-measures
-at whatever moment you park the playhead on.
+highlight clips. The PiP knobs (look direction, zoom, canvas aspect, cross-source sync, seam roll, mirror —
+drag/presets/steppers in the browser) are likewise live first and persisted only on Apply; because every
+setting changes what the burned clips show, any changed value clears their burned-markers so the re-run
+re-burns all of them.
 
 ## Honest data, everywhere
 
@@ -137,7 +138,7 @@ aerotrackhud/gps.py       parse + auto-align + channels (authoritative instrumen
 aerotrackhud/insv.py      .insv trailer/offset-table parser → IMU samples + lens calibration (serials never parsed out)
 aerotrackhud/camera.py    raw-master pairing (footage↔footage sync) + placed, cached IMU on the content axis
 aerotrackhud/attitude.py  camera-IMU attitude fit: gates, polarity, azimuth scan → measured bank/pitch/g series
-aerotrackhud/virtcam.py   dual-fisheye → perspective warp (equidistant + barrel) + AUTO mount calibration (unwrap-correlation) + per-lens mp4s
+aerotrackhud/virtcam.py   dual-fisheye → perspective warp (equidistant + barrel) + idealized back-to-back mount + roll/mirror basis transform + per-lens mp4s
 aerotrackhud/field.py     airport/runway lookup     aerotrackhud/terrain.py  per-fix ground height
 aerotrackhud/overlay.py   HUD geometry + highlight burn-in (cards band, chase panel, PiP picture-frame)
 aerotrackhud/highlights.py deterministic event detection
