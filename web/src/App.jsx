@@ -888,7 +888,7 @@ function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview,
         onPointerCancel={() => { dragRef.current = null }}
       />
       {/* perspective PiP over the raw dual-fisheye master (live; Apply persists) */}
-      {gps.virtcam && <VirtPip vref={vref} name={name} vc={gps.virtcam} pip={pip} onSteer={(y, p) => { onPip('yaw', y); onPip('pitch', p) }} />}
+      {gps.virtcam && <VirtPip vref={vref} name={name} vc={gps.virtcam} pip={pip} onSteer={(y, p) => onPip({ yaw: y, pitch: p })} />}
     </div>
     {/* controls BELOW the footage — presets + knobs; they never overlap the HUD they control */}
     <div className="ctrls">
@@ -900,26 +900,26 @@ function GpsVideo({ vref, name, rel, gps, field, off, tail, head, zoom, preview,
       {gps.virtcam && (<>
         <div className="btnrow" role="group" aria-label="perspective look">
           {Object.entries(PIP_VIEWS).map(([m, [y, p]]) => (
-            <button key={m} className={pip.yaw === y && pip.pitch === p ? 'on' : ''} onClick={() => { onPip('yaw', y); onPip('pitch', p) }}>{m}</button>
+            <button key={m} className={pip.yaw === y && pip.pitch === p ? 'on' : ''} onClick={() => onPip({ yaw: y, pitch: p })}>{m}</button>
           ))}
         </div>
         <label className="field"><span>PiP zoom ×</span>
           <div className="stepper">
-            <button disabled={cal?.busy} onClick={() => onPip('zoom', Math.min(4, Math.max(0.25, +(pip.zoom - 0.25).toFixed(2))))}>−</button>
-            <input type="number" min="0.25" max="4" step="any" value={pip.zoom} onChange={(e) => onPip('zoom', Number(e.target.value))} />
-            <button disabled={cal?.busy} onClick={() => onPip('zoom', Math.min(4, Math.max(0.25, +(pip.zoom + 0.25).toFixed(2))))}>+</button>
+            <button disabled={cal?.busy} onClick={() => onPip({ zoom: Math.min(4, Math.max(0.25, +(pip.zoom - 0.25).toFixed(2))) })}>−</button>
+            <input type="number" min="0.25" max="4" step="any" value={pip.zoom} onChange={(e) => onPip({ zoom: Number(e.target.value) })} />
+            <button disabled={cal?.busy} onClick={() => onPip({ zoom: Math.min(4, Math.max(0.25, +(pip.zoom + 0.25).toFixed(2))) })}>+</button>
           </div>
         </label>
         <div className="btnrow" role="group" aria-label="PiP aspect">
           {[[1, '1:1'], [4 / 3, '4:3'], [16 / 9, '16:9']].map(([a, lab]) => (
-            <button key={lab} className={Math.abs(pip.aspect - a) < 0.01 ? 'on' : ''} onClick={() => onPip('aspect', a)}>{lab}</button>
+            <button key={lab} className={Math.abs(pip.aspect - a) < 0.01 ? 'on' : ''} onClick={() => onPip({ aspect: a })}>{lab}</button>
           ))}
         </div>
         <label className="field"><span>PiP sync (s)</span>
           <div className="stepper">
-            <button disabled={cal?.busy} onClick={() => onPip('sync', Math.min(10, Math.max(-10, +(pip.sync - 0.25).toFixed(2))))}>−</button>
-            <input type="number" min="-10" max="10" step="any" value={pip.sync} onChange={(e) => onPip('sync', Number(e.target.value))} />
-            <button disabled={cal?.busy} onClick={() => onPip('sync', Math.min(10, Math.max(-10, +(pip.sync + 0.25).toFixed(2))))}>+</button>
+            <button disabled={cal?.busy} onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync - 0.25).toFixed(2))) })}>−</button>
+            <input type="number" min="-10" max="10" step="any" value={pip.sync} onChange={(e) => onPip({ sync: Number(e.target.value) })} />
+            <button disabled={cal?.busy} onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync + 0.25).toFixed(2))) })}>+</button>
           </div>
         </label>
         <button className="primary" style={{ marginTop: 0 }} disabled={cal?.busy} title="Measure the real lens mount from the footage at the playhead (re-burns every clip)" onClick={doCalib}>
@@ -1037,7 +1037,7 @@ function RunDetail({ name, back }) {
       {gps && detail.full && (
         <div className="clip-card" style={{ borderLeftColor: '#f97316' }}>
           <h3 style={{ marginTop: 0 }}>🎬 Full footage — live HUD</h3>
-          <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} pip={pipCur} onPip={(k, v) => setPipV({ ...pipCur, [k]: v })} onCalibrated={() => { setDetail(null); setReload((r) => r + 1) }} />
+          <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} pip={pipCur} onPip={(patch) => setPipV({ ...pipCur, ...patch })} onCalibrated={() => { setDetail(null); setReload((r) => r + 1) }} />
           <p className="hint" style={{ margin: '6px 0 0' }}>
             Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the row BELOW the footage: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources — Apply persists these and burns them in. If overlap content still doubles at the seam, park the playhead somewhere with real texture and hit Calibrate mount here.</p>
           <div className="settings">
