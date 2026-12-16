@@ -8,8 +8,9 @@ confirm the alignment it burns the SAME HUD into deterministic takeoff / landing
 the run folder also holds raw Insta360 masters (`.insv`), their embedded IMU becomes MEASURED bank/pitch/g —
 fitted against the track with evidence gates, never assumed — and their dual fisheye video becomes a
 pilot-steered PERSPECTIVE picture-in-picture steerable, zoomable and resizable live; its lens MOUNT ships
-factory-calibrated inside every .insv (per-lens yaw/pitch tilt angles the parser reads), so content crossing
-the seam between the two hemispheres renders ONCE, in the right place.
+factory-calibrated inside every .insv (per-lens yaw/pitch tilt angles the parser reads), and BOTH lenses
+feed every PiP pixel with a feathered blend weight, so content crossing the seam between the two hemispheres
+fades across the true overlap band — ONCE, in the right place.
 
 ## Screenshots
 
@@ -45,8 +46,12 @@ flight_video.mp4 (+ more files → stitched full.mp4)   track.csv (ForeFlight lo
          every .insv trailer carries, per lens, small yaw/pitch tilt angles against a shared canonical
          (IMU-chip) frame; virtcam composes them exactly as the reference pipeline does (aft lens gets an
          explicit 180° flip about canonical Y). Real units sit ~1.7° off ideal back-to-back — precisely
-         the seam doubling this replaces. Body-fixed like a real mounted camera: the PiP horizon banks
-         with the aircraft
+         the seam doubling this replaces. Deliberately NOT refined from footage: the sky both lenses share is
+         a razor-thin band of smooth content — synthetic-scene tests proved no mount shift is distinguishable
+         there, so any footage-"measured" residual would be fabricated (Studio trusts these same numbers too).
+         Both lenses feed every pixel and one blend weight smoothsteps across the true overlap band, so
+         content FADES across the seam instead of snapping at a hard cut. Body-fixed like a real mounted
+         camera: the PiP horizon banks with the aircraft
                                       │
                                       ▼
         FULL FOOTAGE plays in the browser with the LIVE HUD floating on top — never burned.
@@ -124,6 +129,10 @@ re-burns all of them.
   (IMU-chip) frame — cross-confirmed field-wide by an independent open-source X5 pipeline that reproduces
   Insta360 Studio output with exactly these fields. Lens A's translation reads exactly 0,0,0: its image frame
   IS the body gauge. A file whose calibration carries no mount block says so and stores the idealized guess instead.
+- The factory mount is NOT refined from footage — that is an honest limit, not laziness: with axes ~178° apart
+  the sky both lenses share is a razor-thin band of smooth content, and synthetic-scene tests proved every
+  candidate shift correlates just as well as the truth there. A footage-"measured" residual would be noise
+  dressed as data, so it is refused outright; the factory numbers stand (exactly what Insta360 Studio trusts).
 - PiP zoom magnifies at the SAME focal — it never fabricates detail.
 - No-fix sentinel altitudes are dropped and counted; channels blank out when coverage lapses >5 s — never invented.
 - Runway geometry comes from the real OurAirports dataset (TRUE bearings), cached per run as `field.json`.

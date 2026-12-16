@@ -27,9 +27,15 @@ banks. That is why virtcam needs no attitude channels at all — the footage con
 attitude.
 
 Everything downstream (burn + browser) consumes ONE precomputed gather map per run (source_lut): every pixel
-of the perspective canvas -> bilinear weights into the hstacked dual-fisheye decode frame, lens selected per
-pixel by which hemisphere contains the ray. The browser mirrors this exact math in a fragment shader over two
-<video> textures; both surfaces composite the result as a picture-frame PiP (drop shadow) at top-right.
+of the perspective canvas -> bilinear weights into BOTH lens disks plus one blend weight, so content fades
+across the true overlap band instead of snapping at a hard hemisphere cut. The factory angles are FINAL —
+the residual they leave is deliberately NOT measured from the footage: with axes ~178° apart and half-FOVs
+of 91.1/89.1°, the sky BOTH lenses share is a razor-thin band, its content (horizon gradients, distant
+terrain) varies far too smoothly along it to discriminate a mount shift — synthetic-scene tests proved any
+candidate shift scores as well as the truth there, so a "measured" correction would be fabricated. Studio
+does not measure one either; it trusts exactly these per-unit numbers. The browser mirrors
+this exact math in a fragment shader over two <video> textures; both surfaces composite the result as a
+picture-frame PiP (drop shadow) at top-right.
 
 The raw .insv itself is not playable in a browser, so each master is also stream-copied into per-lens mp4s
 (ensure_lens_streams) — same frames, same codec, no re-encode; the live preview plays those.
@@ -142,14 +148,29 @@ def undistort(rd):
     return 0.5 * (lo + hi)
 
 
+def blend_weight(theta_a: np.ndarray, hA_deg: float, theta_b: np.ndarray, hB_deg: float) -> np.ndarray:
+    """FEATHER weight w in [0,1] for lens A (browser shader computes the identical formula). Each lens sees
+    out to its own half_fov; with opposed axes the directions BOTH cover form a band ~ (hA+hB-180) deg wide
+    around the seam circle. Margins g_k = h_k - theta_k say how deep a ray sits inside each lens's reach:
+    only-A -> ratio > 1 clamps to w=1, only-B -> ratio < 0 clamps to 0, and across the true overlap band
+    the smoothstep ramps — content fades from one lens into the other instead of snapping at a hard cut.
+    (A few corner directions sit inside neither reach; there both margins are negative and the source is
+    black disk-corner anyway, so whatever weight falls out multiplies black.)"""
+    ga = hA_deg - np.degrees(theta_a)
+    gb = hB_deg - np.degrees(theta_b)
+    r = np.clip(ga / (ga + gb), 0.0, 1.0)
+    return r * r * (3.0 - 2.0 * r)
+
+
 def source_lut(lenses: list, src_w: int, src_h: int, yaw_deg: float, pitch_deg: float,
                zoom: float, aspect: float, n_h: int) -> dict:
     """Precomputed gather map for the WHOLE run: every pixel of the perspective canvas (n_h rows x
     round(n_h*aspect) cols) -> bilinear weights (integer corners + fractions) into the hstacked decode frame
-    [lens0 | lens1]. Resolution-independent by construction: qx/qy are normalized pinhole coords built from
-    tan(FOV/2)/zoom per axis, and pixel centers sample at (i+0.5)/n on both surfaces. Lens bases come from
-    the doc (factory mount via factory_bases, or DEFAULT_BASES when a file carries none); lens selection is
-    by hemisphere of lens 0's axis."""
+    [lens0 | lens1] FOR BOTH DISKS plus one feather weight per pixel. Resolution-independent by construction:
+    qx/qy are normalized pinhole coords built from tan(FOV/2)/zoom per axis, and pixel centers sample at
+    (i+0.5)/n on both surfaces. Lens bases come from the doc (the per-unit factory mount angles parsed from
+    the trailer, or DEFAULT_BASES when a file carries none); lens mixing is blend_weight's smoothstep across
+    the overlap band."""
     axis_v, right_v, down_v = view_basis(yaw_deg, pitch_deg)
     t_y = math.tan(math.radians(FOV_DEG / 2.0)) / zoom          # vertical half-extent in pinhole units
     t_x = t_y * aspect                                          # same focal -> wider canvas sees proportionally more
@@ -164,52 +185,53 @@ def source_lut(lenses: list, src_w: int, src_h: int, yaw_deg: float, pitch_deg: 
     d = [axis_v[i] * cos_t + (right_v[i] * np.cos(phi) + down_v[i] * np.sin(phi)) * sin_t for i in range(3)]
 
     cx, cy = (src_w - 1) / 2.0, (src_h - 1) / 2.0
-    xs, ys = None, None
-    mask_a = None
-    for i, b in enumerate(lenses):
+    thetas, projs = [], []
+    for b in lenses:                        # BOTH disks supply every pixel; the weight decides the mix
         a, m, dn = b["axis"], b["right"], b["down"]
         c = d[0] * a[0] + d[1] * a[1] + d[2] * a[2]
-        if i == 0:
-            mask_a = c > 0.0                 # ray in the forward lens's hemisphere -> stream 0 supplies it
         theta_f = np.arccos(np.clip(c, -1.0, 1.0))          # equidistant off-axis angle
         du = d[0] * m[0] + d[1] * m[1] + d[2] * m[2]        # ray components along the lens image axes
         dv = d[0] * dn[0] + d[1] * dn[1] + d[2] * dn[2]
         rho = np.hypot(du, dv)
         f_dec = (src_w / 2.0) / math.radians(float(b["half_fov_deg"]))
         scale = f_dec * theta_f / np.maximum(rho, 1e-9)     # rs/rho; rho->0 pulls the offset to 0 anyway
-        px, py = cx + du * scale, cy + dv * scale
-        if i == 0:
-            xs_a, ys_a = px, py
-        else:
-            xs = np.where(mask_a, xs_a, px + src_w)          # lens 1 lives in the RIGHT half of the hstack
-            ys = np.where(mask_a, ys_a, py)
-    x0 = np.clip(np.floor(xs).astype(np.int32), 0, 2 * src_w - 1)
-    y0 = np.clip(np.floor(ys).astype(np.int32), 0, src_h - 1)
-    return {
-        "x0": x0, "y0": y0,
-        "x1": np.clip(x0 + 1, 0, 2 * src_w - 1), "y1": np.clip(y0 + 1, 0, src_h - 1),
-        "fx": (xs - np.floor(xs)).astype(np.float32)[..., None],
-        "fy": (ys - np.floor(ys)).astype(np.float32)[..., None],
-    }
+        thetas.append(theta_f)
+        projs.append((cx + du * scale, cy + dv * scale))    # in each disk's OWN coords (browser has 2 textures)
+    w = blend_weight(thetas[0], float(lenses[0]["half_fov_deg"]),
+                     thetas[1], float(lenses[1]["half_fov_deg"]))
+    lut = {"w": w.astype(np.float32)[..., None]}
+    for tag, (xs, ys) in zip(("a", "b"), projs):            # integer bilinear corners + fractions per lens
+        x0 = np.clip(np.floor(xs).astype(np.int32), 0, src_w - 1)
+        y0 = np.clip(np.floor(ys).astype(np.int32), 0, src_h - 1)
+        lut[tag + "x0"], lut[tag + "y0"] = x0, y0
+        lut[tag + "x1"], lut[tag + "y1"] = np.clip(x0 + 1, 0, src_w - 1), np.clip(y0 + 1, 0, src_h - 1)
+        lut[tag + "fx"] = (xs - np.floor(xs)).astype(np.float32)[..., None]
+        lut[tag + "fy"] = (ys - np.floor(ys)).astype(np.float32)[..., None]
+    return lut
 
 
 def warp_frame(rgb_h: np.ndarray, lut: dict) -> np.ndarray:
-    """Bilinear gather of one hstacked dual-fisheye frame through the run's LUT — the exact math the browser
-    fragment shader runs (manual 4-tap bilinear there too, so texel-center conventions agree)."""
-    fx, fy = lut["fx"], lut["fy"]
-    return (rgb_h[lut["y0"], lut["x0"]] * ((1 - fx) * (1 - fy))
-            + rgb_h[lut["y0"], lut["x1"]] * (fx * (1 - fy))
-            + rgb_h[lut["y1"], lut["x0"]] * ((1 - fx) * fy)
-            + rgb_h[lut["y1"], lut["x1"]] * (fx * fy)).astype(np.uint8)
+    """Bilinear gather of one hstacked dual-fisheye frame through the run's LUT — each lens gathered from its
+    own half of the decode frame, then feather-mixed by the stored weight. The exact math the browser fragment
+    shader runs (manual 4-tap bilinear there too, so texel-center conventions agree)."""
+    out = None
+    for tag, off in (("a", 0), ("b", rgb_h.shape[1] // 2)):   # lens 1 lives in the RIGHT half of the hstack
+        fx, fy = lut[tag + "fx"], lut[tag + "fy"]
+        g = (rgb_h[lut[tag + "y0"], lut[tag + "x0"] + off] * ((1 - fx) * (1 - fy))
+             + rgb_h[lut[tag + "y0"], lut[tag + "x1"] + off] * (fx * (1 - fy))
+             + rgb_h[lut[tag + "y1"], lut[tag + "x0"] + off] * ((1 - fx) * fy)
+             + rgb_h[lut[tag + "y1"], lut[tag + "x1"] + off] * (fx * fy))
+        out = g if out is None else (out * lut["w"] + g * (1.0 - lut["w"]))
+    return out.astype(np.uint8)
 
 
 def decode_frames(insv_path: str, p_lo: float, p_hi: float, fps: float, src_w: int, src_h: int):
     """Decode the raw master's LOCAL window [p_lo, p_hi] into hstacked (src_h, 2*src_w, 3) frames at fps —
     both lens tracks of one file in ONE process, so they are frame-locked by construction. Generator; ends
-    honestly when the stream does."""
+    honestly when the stream does. src_w/src_h are the decode target size — the run's LUT was built for it."""
     proc = subprocess.Popen(
         ["ffmpeg", "-v", "error", "-ss", f"{p_lo:.3f}", "-to", f"{p_hi:.3f}", "-i", insv_path,
-         "-filter_complex", f"[0:v:0][0:v:1]hstack=inputs=2,fps={fps},format=rgb24[out]",
+         "-filter_complex", f"[0:v:0][0:v:1]hstack=inputs=2,fps={fps},scale={2 * src_w}:{src_h},format=rgb24[out]",
          "-map", "[out]", "-f", "rawvideo", "-pix_fmt", "rgb24", "-"],
         stdout=subprocess.PIPE)
     frame_bytes = src_w * 2 * src_h * 3

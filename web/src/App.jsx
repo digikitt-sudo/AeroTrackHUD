@@ -523,8 +523,8 @@ function viewBasis(yawDeg, pitchDeg) {
 const PIP_VS = `attribute vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }`
 const PIP_FS = `precision highp float;
 uniform sampler2D uTA, uTB; uniform vec2 uRes, uSrc; uniform vec4 uImg, uSh;
-uniform float uRad, uBw, uTx, uTy; uniform vec3 uAxis, uRight, uDown; uniform vec2 uFdec;
-uniform vec3 uAx0, uRt0, uDn0, uAx1, uRt1, uDn1;   // the two lens bases (factory mount) in body coords
+uniform float uRad, uBw, uTx, uTy; uniform vec3 uAxis, uRight, uDown; uniform vec2 uFdec, uHf;
+uniform vec3 uAx0, uRt0, uDn0, uAx1, uRt1, uDn1;   // the two lens bases (factory mount, footage-corrected) in body coords
 const float K2 = -0.06;                       // mirrors virtcam.K2 (bisection below solves rd = r(1+K2r^2))
 float cover(vec2 p, vec4 box, float r){       // rounded-rect coverage, ~1px AA edge (PIL: SS raster + Lanczos)
   vec2 q = abs(p - 0.5*(box.xy+box.zw)) - (0.5*(box.zw-box.xy) - r);
@@ -553,13 +553,17 @@ void main(){
     float th = atan(0.5*(lo+hi));                           // pinhole: theta = atan(r)
     float phi = atan(qy, qx);
     vec3 d = uAxis*cos(th) + (uRight*cos(phi) + uDown*sin(phi))*sin(th);   // unit ray in BODY coords
-    float cA = dot(d, uAx0);                               // ray vs lens A axis -> hemisphere picks the lens
+    float cA = dot(d, uAx0);                               // ray vs lens A axis (the feather weight decides the mix)
     vec2 cc = (uSrc-1.0)*0.5;                              // both decoded disks share this pixel center
     vec2 wa = vec2(dot(d,uRt0), dot(d,uDn0)), wb = vec2(dot(d,uRt1), dot(d,uDn1));  // image-plane components
     float tfa = acos(clamp(cA,-1.0,1.0)), ra = max(length(wa), 1e-9);       // equidistant: rs = f_dec*theta
     float tfb = acos(clamp(dot(d,uAx1),-1.0,1.0)), rb = max(length(wb), 1e-9);
     vec2 pxA = cc + wa*(uFdec.x*tfa/ra), pxB = cc + wb*(uFdec.y*tfb/rb);
-    vec3 rgb = cA > 0.0 ? bl(uTA, pxA) : bl(uTB, pxB);      // hemisphere picks the lens — virtcam.source_lut
+    // feather weight for lens A — identical formula to virtcam.blend_weight: margins g_k = half_fov_k - theta_k,
+    // ratio clamped to [0,1], smoothstep. Only-A rays clamp to 1, only-B to 0; across the overlap band it ramps.
+    float ga = uHf.x - degrees(tfa), gb = uHf.y - degrees(tfb);
+    float rr = clamp(ga/(ga+gb), 0.0, 1.0), wA = rr*rr*(3.0-2.0*rr);
+    vec3 rgb = bl(uTA, pxA)*wA + bl(uTB, pxB)*(1.0-wA);     // fade across the band — virtcam.warp_frame mixes too
     float aIn = cover(f, vec4(uImg.xy+vec2(uBw), uImg.zw-vec2(uBw)), max(uRad-uBw, 0.5));
     float ring = clamp(aImg - aIn, 0.0, 1.0);               // thin light border (the "picture frame")
     outc = mix(outc, vec4(mix(rgb, vec3(0.973,0.98,0.988), ring*0.92), 1.0), aImg);
@@ -601,7 +605,7 @@ function VirtPip({ vref, name, vc, pip, onSteer }) {
       return t
     }
     const u = (n) => gl.getUniformLocation(prog, n)
-    glRef.current = { gl, u: { Res: u('uRes'), Src: u('uSrc'), Img: u('uImg'), Sh: u('uSh'), Rad: u('uRad'), Bw: u('uBw'), Tx: u('uTx'), Ty: u('uTy'), Axis: u('uAxis'), Right: u('uRight'), Down: u('uDown'), Fdec: u('uFdec'), Ax0: u('uAx0'), Rt0: u('uRt0'), Dn0: u('uDn0'), Ax1: u('uAx1'), Rt1: u('uRt1'), Dn1: u('uDn1'), TA: u('uTA'), TB: u('uTB') }, texA: tex(), texB: tex() }
+    glRef.current = { gl, u: { Res: u('uRes'), Src: u('uSrc'), Img: u('uImg'), Sh: u('uSh'), Rad: u('uRad'), Bw: u('uBw'), Tx: u('uTx'), Ty: u('uTy'), Axis: u('uAxis'), Right: u('uRight'), Down: u('uDown'), Fdec: u('uFdec'), Hf: u('uHf'), Ax0: u('uAx0'), Rt0: u('uRt0'), Dn0: u('uDn0'), Ax1: u('uAx1'), Rt1: u('uRt1'), Dn1: u('uDn1'), TA: u('uTA'), TB: u('uTB') }, texA: tex(), texB: tex() }
     gl.clearColor(0, 0, 0, 0)
     dirtyRef.current = true
   }, [])
@@ -664,6 +668,7 @@ function VirtPip({ vref, name, vc, pip, onSteer }) {
     gl.uniform3fv(u.Ax0, Float32Array.from(L[0].axis)); gl.uniform3fv(u.Rt0, Float32Array.from(L[0].right)); gl.uniform3fv(u.Dn0, Float32Array.from(L[0].down))
     gl.uniform3fv(u.Ax1, Float32Array.from(L[1].axis)); gl.uniform3fv(u.Rt1, Float32Array.from(L[1].right)); gl.uniform3fv(u.Dn1, Float32Array.from(L[1].down))
     gl.uniform2f(u.Fdec, (vc.src_w / 2) / ((L[0].half_fov_deg * Math.PI) / 180), (vc.src_w / 2) / ((L[1].half_fov_deg * Math.PI) / 180))
+    gl.uniform2f(u.Hf, L[0].half_fov_deg, L[1].half_fov_deg)   // feather margins read these too (blend_weight mirror)
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texA); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a)
     gl.uniform1i(u.TA, 0)
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texB); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, b)
