@@ -39,12 +39,6 @@ class RunConfig:
     pip_sync_s: float = 0.0     # fine time adjust between the two video sources (seconds): overlap content
                                 # must land at the same instant on both decoded tracks — the pilot nudges this
                                 # until shared features move in step across the seam
-    pip_mount_roll_deg: float = 0.0  # lens B storage-frame roll about its own axis (degrees) — footage CANNOT
-                                # measure it (the lenses share only a ~0.2° band; see virtcam's docstring), so
-                                # it is pilot-set: rotates the stored aft basis right/down via mount_basis()
-    pip_mount_mirrored: bool = False  # lens B stored left-right flipped? negates its right vector (the other
-                                # unmeasurable degree of freedom — chirality); both knobs apply identically in
-                                # the burn (overlay) and the browser shader, so live preview == burned clips
 
 
 def save_run_config(run_dir: str, cfg: RunConfig) -> str:

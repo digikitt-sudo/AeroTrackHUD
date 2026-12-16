@@ -11,8 +11,9 @@ What we take from it, and why:
     xyz — at ~1 kHz. Raw counts; the physical scale is NOT labeled anywhere in the file, so it gets
     calibrated downstream by fitting against the track (same evidence-first philosophy as gps.py).
   * ExtraMetadata (record id 1, protobuf): camera model + firmware strings for disclosure and per-lens
-    calibration strings — fisheye intrinsics on the SENSOR grid plus, when present, each lens's fixed
-    IMU->camera mount quaternion and gyro bias.
+    calibration strings — fisheye intrinsics on the SENSOR grid plus each lens's FACTORY MOUNT: small
+    yaw/pitch tilt angles against a shared canonical (IMU-chip) frame, plus a translation that reads
+    exactly 0,0,0 for lens A. The mount was always in these files; earlier code just misread the layout.
 
 What we deliberately NEVER extract: the device serial and internal file paths that sit in the same
 protobuf. Personal data stops here.
@@ -175,39 +176,75 @@ def parse_extra_metadata(buf: bytes) -> dict:
 
 
 def parse_calibration(s: str) -> dict:
-    """One calibration string -> {"model_type", "lenses": [{focal_px, cx, cy, k_a, k_b, half_fov_deg
-    [, mount_block, sensor_w, sensor_h]}], "extra": [trailing numbers...], "raw": s}.
+    """One calibration string -> {"model_type", "lenses": [typed lens dicts], "extra": [...], "raw": s}.
 
-    Layout observed on X4: <type> then one group per lens — six numbers (focal px, principal point,
-    two distortion terms, half-FOV deg). Some strings carry a 7-number mount block after each group's
-    six: three tiny values (one group reads exactly 0,0,0) then an exact 1.0 and three more small
-    numbers — plausibly translation(3)+rotation(4) from the single IMU chip to EACH lens (they differ
-    per lens, so they are NOT gyro bias; the four-let tail is not unit-norm as stored). That reading
-    is a hypothesis: the block rides along raw and downstream verification decides. A mount block is
-    detected by its shape (three |values| < 0.5 then one ≈ 1.0), never guessed when absent.
+    Two group shapes are recognized by SHAPE (never guessed):
 
-    Principal points sit on the SENSOR grid (e.g. cx ~4007 for a lens covering an 8000-wide half of a
-    16000x6000 stitched sensor), NOT the decoded track — rescaling to footage pixels is the caller's
-    calibration step, confirmed by fitting the horizon against the track-derived heading. The meaning of
-    the two distortion numbers and of unlabeled tail values is NOT claimed here; raws ride along so
-    downstream can verify."""
+    * MEI extended group — starts with the mirror parameter xi (0.5 < v < 3, e.g. 1.94817) and carries
+      separate fx/fy: [xi, fx, fy, cx, cy, yaw°, pitch°, half_fov°, t_x,t_y,t_z, k1..k4, zero, p1, p2,
+      s1..s4, tauX, tauY] then this group's sensor-grid pair (ref_w, ref_h). This is the model Insta360
+      Studio actually projects with (unified spherical: x = X/(Z+xi), then radial k1..k4 + tangential
+      p1,p2 + thin-prism s1..s4 in normalized space) — cross-confirmed against an independent open-source
+      X5 pipeline that reproduces Studio output to ~22 dB PSNR with exactly these fields.
+
+    * Legacy group — starts with a single focal length (v > 1000): [focal_px, cx, cy, yaw°, pitch°,
+      half_fov°], optionally followed by the same t(3) + flag(≈1.0) + tail(3) block seen on X4.
+
+    The per-lens yaw/pitch ARE the factory mount extrinsics: small degrees of lens-frame tilt against a
+    shared canonical (IMU-chip) frame, composed exactly as R_k = Ry(180° if aft)·Ry(yaw)·Rx(pitch). Lens
+    A's t reads exactly 0,0,0 — it sits at the canonical center; lens B's t (~3 cm along the axis) is
+    its physical back-to-back offset, irrelevant for distant scenery. The aft lens's 180° flip about
+    canonical Y is NOT in these numbers (no small angle can encode it); callers apply it by convention.
+    Principal points sit on the SENSOR grid (cx ~4007 for a lens covering an 8000-wide half of a
+    16000x6000 stitched sensor). tau/tail values ride along raw — meaning not claimed, never used."""
     try:
         vals = [float(t) for t in s.split("_")]
     except ValueError:
         return {"model_type": None, "lenses": [], "extra": [], "raw": s}
+
+    def is_ref(j):  # a sensor-grid pair reads big-then-small (16000_6000), never focal/cx order
+        return j + 1 < len(vals) and vals[j] > 2.0 * vals[j + 1] > 4000.0
+
     lenses, i = [], 1  # vals[0] is the group type tag — kept raw, meaning not claimed
-    while i + 6 <= len(vals):
-        f, cx, cy, k_a, k_b, fov = vals[i:i + 6]
-        if not (f > 100.0 and 20.0 < fov < 179.5 and abs(k_a) < 10.0 and abs(k_b) < 10.0):
+    while i < len(vals):
+        v = vals[i]
+        if 0.5 < v < 3.0 and i + 2 <= len(vals) and vals[i + 1] > 1000.0:  # MEI group (xi first)
+            full = is_ref(i + 24)   # full profile carries k1..k4, s1..s4 and tauX/tauY too
+            if full and i + 27 <= len(vals):
+                g = {"model": "mei", "xi": v, "fx_px": vals[i + 1], "fy_px": vals[i + 2],
+                     "cx_px": vals[i + 3], "cy_px": vals[i + 4], "yaw_deg": vals[i + 5],
+                     "pitch_deg": vals[i + 6], "half_fov_deg": vals[i + 7], "t": vals[i + 8:i + 11],
+                     "k1": vals[i + 11], "k2": vals[i + 12], "k3": vals[i + 13], "k4": vals[i + 14],
+                     "p1": vals[i + 16], "p2": vals[i + 17],
+                     "s1": vals[i + 18], "s2": vals[i + 19], "s3": vals[i + 20], "s4": vals[i + 21],
+                     "tau_x": vals[i + 22], "tau_y": vals[i + 23],
+                     "ref_w": vals[i + 24], "ref_h": vals[i + 25]}
+                i += 27  # group(24) + ref pair(2) + per-group type tag(1)
+            elif not full and is_ref(i + 16) and i + 19 <= len(vals):
+                g = {"model": "mei", "xi": v, "fx_px": vals[i + 1], "fy_px": vals[i + 2],
+                     "cx_px": vals[i + 3], "cy_px": vals[i + 4], "yaw_deg": vals[i + 5],
+                     "pitch_deg": vals[i + 6], "half_fov_deg": vals[i + 7], "t": vals[i + 8:i + 11],
+                     "k1": vals[i + 11], "k2": vals[i + 12], "k3": vals[i + 13],
+                     "p1": vals[i + 14], "p2": vals[i + 15],
+                     "ref_w": vals[i + 16], "ref_h": vals[i + 17]}
+                i += 19  # group(16) + ref pair(2) + per-group type tag(1)
+            else:
+                break  # xi-shaped value that fits no known MEI layout — stop honestly
+        elif v > 1000.0 and i + 6 <= len(vals) and 20.0 < vals[i + 5] < 179.5:  # legacy group
+            g = {"model": "equi", "focal_px": v, "cx_px": vals[i + 1], "cy_px": vals[i + 2],
+                 "yaw_deg": vals[i + 3], "pitch_deg": vals[i + 4], "half_fov_deg": vals[i + 5]}
+            i += 6
+            if (i + 7 <= len(vals) and all(abs(x) < 0.5 for x in vals[i:i + 3])
+                    and abs(vals[i + 3] - 1.0) < 0.2):  # t(3)+flag+bias block by shape
+                g["t"] = vals[i:i + 3]
+                g["tail"] = vals[i + 4:i + 7]
+                i += 7
+            if is_ref(i):
+                g["ref_w"], g["ref_h"] = vals[i], vals[i + 1]
+                i += 2
+        else:
             break  # no longer looking at a lens group — stop honestly, keep the tail raw
-        g = {"focal_px": f, "cx": cx, "cy": cy, "k_a": k_a, "k_b": k_b, "half_fov_deg": fov}
-        if (i + 16 <= len(vals) and all(abs(x) < 0.5 for x in vals[i + 6:i + 9])
-                and abs(vals[i + 9] - 1.0) < 0.2):  # mount block shape — see docstring
-            g["mount_block"] = vals[i + 6:i + 13]
-            g["sensor_w"], g["sensor_h"] = vals[i + 13], vals[i + 14]
-            i += 10  # block(7) plus this group's grid pair + one unlabeled tail number
         lenses.append(g)
-        i += 6
     return {"model_type": int(vals[0]) if vals else None, "lenses": lenses,
             "extra": vals[i:], "raw": s}
 
@@ -218,7 +255,7 @@ def read_telemetry(path: str) -> dict:
     """One .insv -> everything this product needs from its telemetry trailer:
 
         {"model", "firmware", "imu": [(t_us, ax, ay, az, gx, gy, gz), ...],
-         "calibration": [parsed calibration string dicts...]}   # per-lens intrinsics + mount quat/bias
+         "calibration": [parsed calibration string dicts...]}   # per-lens intrinsics + factory mount angles
 
     Personal fields (serial, internal paths) are never parsed out of the protobuf — see module docstring."""
     tr = read_trailer(path)

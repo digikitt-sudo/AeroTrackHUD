@@ -12,22 +12,19 @@ Fisheye radial model CONFIRMED equidistant (rs = f_dec * theta): a landmark visi
 168.5 deg of off-axis angle under this model vs 141 deg for orthographic — equidistant wins. The per-lens
 radial scale comes straight from the parsed calibration: f_dec = (frame/2) / radians(half_fov_deg).
 
-MOUNT MODEL: the .insv carries lens INTRINSICS only — every calibration string in the trailer was dumped,
-and the "mount_block" candidates read nearly identical for BOTH lenses (they are duplicated chip-IMU bias
-records), so real per-lens orientation is NOT in the file. And it cannot be MEASURED from this footage
-either: both half-FOVs sit at ~90° with opposed axes, so the two hemispheres share a band only ~0.2° wide.
-Verified on real footage: correlation fits over that razor band wander 15+ degrees of roll from frame to
-frame and cannot even settle storage chirality (proper vs mirrored fit within noise of each other). What IS
-known — axes opposed, both disks upright — is exactly the idealized back-to-back guess below. What is NOT
-(lens B's roll about its own axis; whether one track is stored mirrored) are PILOT-SET knobs under the
-footage — plain config values (pip_mount_roll_deg / pip_mount_mirrored): Seam roll rotates lens B's frame
-about its axis, Mirror aft lens negates its right vector. mount_basis() applies both to the stored basis at
-USE time (burn and browser apply the identical transform), so the doc's lenses stay exactly DEFAULT_BASES and
-the knobs behave like every other live setting: adjust in the browser, Apply persists + re-burns.
-GAUGE: body frame := lens A's image frame — F̂ = axis_A, D̂ = down_A; lens A's basis is therefore exactly
-(F̂, R̂, D̂) = ((1,0,0),(0,1,0),(0,0,1)) and the knobs edit only lens B. The view direction is BODY-fixed
-like a real mounted camera: when the aircraft banks, the PiP horizon banks. That is why virtcam needs no
-attitude channels at all — the footage content already moves with attitude.
+MOUNT MODEL: the mount IS in the file — every .insv trailer carries factory-calibrated per-lens calibration
+groups (legacy [focal, cx, cy, yaw°, pitch°, half_fov°] and MEI-extended shapes alike carry the two angles):
+each lens's tilt against a shared canonical (IMU-chip) frame. The aft lens's 180° flip about canonical Y is
+NOT one of those numbers (no small angle encodes it); virtcam applies the convention factory_bases() =
+R_k = Ry(180° if aft)·Ry(yaw)·Rx(pitch), the exact composition an independent open-source X5 pipeline uses
+to reproduce Studio output. GAUGE: body
+frame := lens A's image frame — F̂ = axis_A, D̂ = down_A; lens A's basis is therefore exactly
+DEFAULT_BASES[0] forever (a gauge constant, not a guess), and the factory angles only ever say how lens B
+hangs relative to it (~1.7° off ideal back-to-back on real units — exactly the size of the seam doubling
+this replaced). DEFAULT_BASES[1] survives only as the honest fallback when a file carries no mount block.
+The view direction is BODY-fixed like a real mounted camera: when the aircraft banks, the PiP horizon
+banks. That is why virtcam needs no attitude channels at all — the footage content already moves with
+attitude.
 
 Everything downstream (burn + browser) consumes ONE precomputed gather map per run (source_lut): every pixel
 of the perspective canvas -> bilinear weights into the hstacked dual-fisheye decode frame, lens selected per
@@ -77,28 +74,42 @@ def left(aspect: float) -> float:
     return 1920.0 - MARGIN_R - (PAD + img_w(aspect))
 
 
-# Idealized back-to-back lens bases in body coordinates — stream 0 forward, stream 1 aft, both upright. This
-# is the mount MODEL (what footage can actually support); the pilot's Seam roll / Mirror knobs edit lens B's
-# right/down from here, live in the browser and persisted on Apply. Lens A stays the gauge constants forever.
+# The gauge basis (lens A's own image frame, by definition) plus the honest fallback for a file whose
+# calibration carries no mount block. When mount angles ARE present, factory_bases() computes both bases
+# from them — lens A still comes out exactly DEFAULT_BASES[0] because that IS the gauge.
 DEFAULT_BASES = [
     {"axis": [1.0, 0.0, 0.0], "right": [0.0, 1.0, 0.0], "down": [0.0, 0.0, 1.0]},   # forward lens (gauge)
     {"axis": [-1.0, 0.0, 0.0], "right": [0.0, -1.0, 0.0], "down": [0.0, 0.0, 1.0]},  # aft lens
 ]
 
 
-def mount_basis(b: dict, roll_deg: float, mirrored: bool) -> dict:
-    """The stored basis as the pilot's knobs make it REAL — applied at use time (burn + browser run this
-    exact math), so the doc always stores plain DEFAULT_BASES. Mirror negates the lens's right vector first
-    (storage chirality), then roll rotates the pair about the lens axis by Rodrigues: v' = v·cos δ +
-    (axis×v)·sin δ. With axis⊥both and right×down = -axis on the stored frame, that works out to
-    right' = c·r0 + s·d0 and down' = −s·r0 + c·d0 — identical to web/src mountBasis()."""
-    r0 = [-x for x in b["right"]] if mirrored else list(b["right"])
-    d0 = list(b["down"])
-    t = math.radians(float(roll_deg))
-    c, s = math.cos(t), math.sin(t)
-    return {**b, "axis": list(b["axis"]),
-            "right": [c * x + s * y for x, y in zip(r0, d0)],
-            "down": [-s * x + c * y for x, y in zip(r0, d0)]}
+def factory_bases(gA: dict, gB: dict) -> list:
+    """The two stored bases (axis/right/down unit vectors in BODY coords, gauge = lens A's image frame)
+    built from the factory mount groups parsed by insv.parse_calibration. Composition is the reference
+    pipeline's exact convention: R_k maps lens-frame components to canonical-frame components via
+    R_front = Ry(yaw)·Rx(pitch), R_aft = Ry(180°)·Ry(yaw)·Rx(pitch); a ray then reads (right,down,axis)
+    components in lens k's frame as R_kᵀ·ray_canonical. Expressing every axis back in body coords is
+    taking components along (axis_A, right_A, down_A). By construction the result for lens A is exactly
+    DEFAULT_BASES[0] — the gauge cannot disagree with itself."""
+
+    def _ry(a):
+        c, s = math.cos(a), math.sin(a)
+        return np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]])
+
+    def _rx(b):
+        c, s = math.cos(b), math.sin(b)
+        return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+    RA = _ry(math.radians(float(gA["yaw_deg"]))) @ _rx(math.radians(float(gA["pitch_deg"])))
+    RB = _ry(math.pi) @ _ry(math.radians(float(gB["yaw_deg"]))) @ _rx(math.radians(float(gB["pitch_deg"])))
+    out = []
+    for R in (RA, RB):
+        b = {}
+        for name, j in (("axis", 2), ("right", 0), ("down", 1)):   # lens frame: x=right, y=down, z=axis
+            v = R[:, j]                                            # that lens axis in canonical coords
+            b[name] = [float(v @ RA[:, k]) for k in (2, 0, 1)]     # components along (axis_A, right_A, down_A)
+        out.append(b)
+    return out
 
 
 def view_basis(yaw_deg: float, pitch_deg: float):
@@ -137,8 +148,8 @@ def source_lut(lenses: list, src_w: int, src_h: int, yaw_deg: float, pitch_deg: 
     round(n_h*aspect) cols) -> bilinear weights (integer corners + fractions) into the hstacked decode frame
     [lens0 | lens1]. Resolution-independent by construction: qx/qy are normalized pinhole coords built from
     tan(FOV/2)/zoom per axis, and pixel centers sample at (i+0.5)/n on both surfaces. Lens bases come from
-    the doc (the idealized back-to-back guess as trimmed by the pilot's seam-roll/mirror knobs); lens
-    selection is by hemisphere of lens 0's axis."""
+    the doc (factory mount via factory_bases, or DEFAULT_BASES when a file carries none); lens selection is
+    by hemisphere of lens 0's axis."""
     axis_v, right_v, down_v = view_basis(yaw_deg, pitch_deg)
     t_y = math.tan(math.radians(FOV_DEG / 2.0)) / zoom          # vertical half-extent in pinhole units
     t_x = t_y * aspect                                          # same focal -> wider canvas sees proportionally more

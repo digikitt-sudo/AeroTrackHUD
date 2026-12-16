@@ -7,9 +7,9 @@ then you fine-tune), floats an interactive HUD over the whole stitched timeline 
 confirm the alignment it burns the SAME HUD into deterministic takeoff / landing / cruise highlights. When
 the run folder also holds raw Insta360 masters (`.insv`), their embedded IMU becomes MEASURED bank/pitch/g —
 fitted against the track with evidence gates, never assumed — and their dual fisheye video becomes a
-pilot-steered PERSPECTIVE picture-in-picture steerable, zoomable and resizable live; its two mount degrees
-of freedom footage CANNOT reveal (aft-lens roll, storage mirror) are pilot-set knobs, so content shared by
-both lenses renders ONCE across the seam once you've trimmed them.
+pilot-steered PERSPECTIVE picture-in-picture steerable, zoomable and resizable live; its lens MOUNT ships
+factory-calibrated inside every .insv (per-lens yaw/pitch tilt angles the parser reads), so content crossing
+the seam between the two hemispheres renders ONCE, in the right place.
 
 ## Screenshots
 
@@ -41,12 +41,12 @@ flight_video.mp4 (+ more files → stitched full.mp4)   track.csv (ForeFlight lo
    (optional, same .insv) perspective PiP: each master stream-copies into per-lens mp4s; a pinhole view
          (mild barrel) is warped out of the two ~182° fisheye tracks — equidistant radial model CONFIRMED
          by landmark triangulation — oriented by the pilot's look direction (yaw/pitch degrees right/up of
-         the nose), magnified and reshaped by live knobs. The lens MOUNTS are a MODEL, not a measurement:
-         both half-FOVs sit at ~90° with opposed axes, so the lenses share only a ~0.2° band — far too
-         little shared content to pin aft-lens roll or storage chirality (correlation fits wander 15+ deg
-         frame to frame on real footage). The idealized back-to-back guess is stored; Seam roll and Mirror
-         knobs transform it at use time, identically in burn and shader. Body-fixed like a real mounted
-         camera: the PiP horizon banks with the aircraft
+         the nose), magnified and reshaped by live knobs. The lens MOUNT is factory-calibrated per unit:
+         every .insv trailer carries, per lens, small yaw/pitch tilt angles against a shared canonical
+         (IMU-chip) frame; virtcam composes them exactly as the reference pipeline does (aft lens gets an
+         explicit 180° flip about canonical Y). Real units sit ~1.7° off ideal back-to-back — precisely
+         the seam doubling this replaces. Body-fixed like a real mounted camera: the PiP horizon banks
+         with the aircraft
                                       │
                                       ▼
         FULL FOOTAGE plays in the browser with the LIVE HUD floating on top — never burned.
@@ -57,7 +57,7 @@ flight_video.mp4 (+ more files → stitched full.mp4)   track.csv (ForeFlight lo
         3D model shaded by which way its faces point. Cards: AGL/MSL/GS/VS/BANK/PITCH/G + h:mm:ss clock.
         Upper-right (raw masters only): the perspective PiP as a picture-frame rectangle — rounded corners,
         drop shadow — strictly under 1/3 of the frame width; ALL controls (panel-view presets, look presets,
-        PiP zoom / aspect / cross-source time sync, seam-roll / mirror mount knobs) live in a row BELOW
+        PiP zoom / aspect / cross-source time sync) live in a row BELOW
         the footage — nothing floats over the HUD. The browser mirrors the burn warp exactly (same shader
         math, manual bilinear, identical texel-center convention).
                                       │
@@ -103,7 +103,7 @@ Drop the ForeFlight export into `<run_dir>/track*.csv` (the picker copies it in 
 sits next to a selected clip). Without a persisted offset the pipeline auto-aligns and says so; the
 alignment card in the browser then fine-tunes live (every fix carries `raw_t`, so nudging shifts every
 HUD instantly) and persists only when you press Apply — which is also what unlocks burning the
-highlight clips. The PiP knobs (look direction, zoom, canvas aspect, cross-source sync, seam roll, mirror —
+highlight clips. The PiP knobs (look direction, zoom, canvas aspect, cross-source sync —
 drag/presets/steppers in the browser) are likewise live first and persisted only on Apply; because every
 setting changes what the burned clips show, any changed value clears their burned-markers so the re-run
 re-burns all of them.
@@ -119,11 +119,12 @@ re-burns all of them.
   correlations must clear r=0.6 or NOTHING ships (the disclosed note says so). Bank is never fitted from
   accel tilt (coordinated-turn physics forbids it): it is atan(measured turn rate × speed / g), same as derived.
 - The PiP warp uses the equidistant fisheye model CONFIRMED by landmark triangulation (a tail number visible in
-  both lenses sums to 168.5° off-axis under equidistant vs 141° under orthographic). The real lens MOUNTS are
-  MEASURED from the footage — both disks unwrapped into polar tables, one normalized-cosine correspondence over
-  the overlap region pins lens B down; when the shared ring lacks texture the measurement REFUSES and says so,
-  and the idealized guess (with its doubling seam) is disclosed instead of silently trusted. PiP zoom magnifies
-  at the SAME focal — it never fabricates detail.
+  both lenses sums to 168.5° off-axis under equidistant vs 141° under orthographic). The lens MOUNT is factory
+  data, not a guess: every .insv trailer carries per-lens yaw/pitch tilt angles against a shared canonical
+  (IMU-chip) frame — cross-confirmed field-wide by an independent open-source X5 pipeline that reproduces
+  Insta360 Studio output with exactly these fields. Lens A's translation reads exactly 0,0,0: its image frame
+  IS the body gauge. A file whose calibration carries no mount block says so and stores the idealized guess instead.
+- PiP zoom magnifies at the SAME focal — it never fabricates detail.
 - No-fix sentinel altitudes are dropped and counted; channels blank out when coverage lapses >5 s — never invented.
 - Runway geometry comes from the real OurAirports dataset (TRUE bearings), cached per run as `field.json`.
 
@@ -138,7 +139,7 @@ aerotrackhud/gps.py       parse + auto-align + channels (authoritative instrumen
 aerotrackhud/insv.py      .insv trailer/offset-table parser → IMU samples + lens calibration (serials never parsed out)
 aerotrackhud/camera.py    raw-master pairing (footage↔footage sync) + placed, cached IMU on the content axis
 aerotrackhud/attitude.py  camera-IMU attitude fit: gates, polarity, azimuth scan → measured bank/pitch/g series
-aerotrackhud/virtcam.py   dual-fisheye → perspective warp (equidistant + barrel) + idealized back-to-back mount + roll/mirror basis transform + per-lens mp4s
+aerotrackhud/virtcam.py   dual-fisheye → perspective warp (equidistant + barrel) + factory-mount bases (gauge = lens A frame) + per-lens mp4s
 aerotrackhud/field.py     airport/runway lookup     aerotrackhud/terrain.py  per-fix ground height
 aerotrackhud/overlay.py   HUD geometry + highlight burn-in (cards band, chase panel, PiP picture-frame)
 aerotrackhud/highlights.py deterministic event detection

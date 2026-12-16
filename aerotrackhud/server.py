@@ -393,9 +393,9 @@ async def api_settings(name: str, request: Request):
     flown track kept BEHIND / future path shown AHEAD; pip_yaw_deg/pip_pitch_deg = where the perspective
     PiP looks (degrees right/up of the nose, body-fixed — runs with raw masters only), pip_zoom magnifies
     both axes, pip_aspect widens the canvas at fixed focal, pip_sync_s fine-adjusts time between the two
-    sources, and pip_mount_roll_deg/pip_mount_mirrored trim lens B's storage frame (the two mount degrees
-    of freedom footage cannot measure — see virtcam.mount_basis). Any change clears the burned markers so
-    re-analysis re-burns every clip with the new look; Apply with unchanged values is a cheap no-op pass."""
+    sources. The lens MOUNT is not a setting at all: it ships factory-calibrated inside each .insv and
+    gps.py reads it (see virtcam.factory_bases). Any change clears the burned markers so re-analysis
+    re-burns every clip with the new look; Apply with unchanged values is a cheap no-op pass."""
     run_dir = _run_dir(name)
     body = await request.json()
     try:
@@ -405,7 +405,6 @@ async def api_settings(name: str, request: Request):
         pip_yaw, pip_pitch = float(body.get("pip_yaw_deg", 0.0)), float(body.get("pip_pitch_deg", 0.0))
         pip_zoom, pip_aspect = float(body.get("pip_zoom", 1.0)), float(body.get("pip_aspect", 1.0))
         pip_sync = float(body.get("pip_sync_s", 0.0))
-        pip_roll = float(body.get("pip_mount_roll_deg", 0.0))
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="offset_s, tail_s and head_s must be numbers (seconds); zoom a number")
     if not (5.0 <= tail_s <= 3600.0) or not (5.0 <= head_s <= 3600.0):
@@ -420,17 +419,13 @@ async def api_settings(name: str, request: Request):
         raise HTTPException(status_code=400, detail="pip_aspect must be a w/h ratio between 0.5 and 3")
     if abs(pip_sync) > 10.0:
         raise HTTPException(status_code=400, detail="pip_sync_s must stay within ±10 seconds")
-    if not (-180.0 <= pip_roll <= 180.0):
-        raise HTTPException(status_code=400, detail="pip_mount_roll_deg must stay within ±180°")
-    mirrored = bool(body.get("pip_mount_mirrored", False))
     cfg_path = os.path.join(run_dir, "config.json")
     if not os.path.exists(cfg_path):
         raise HTTPException(status_code=409, detail=f"Run '{name}' has no config to update")
     cfg = load_run_config(run_dir)
     new = {"gps_offset_s": offset_s, "tail_s": tail_s, "head_s": head_s, "zoom": zoom,
            "pip_yaw_deg": pip_yaw, "pip_pitch_deg": pip_pitch, "pip_zoom": pip_zoom,
-           "pip_aspect": pip_aspect, "pip_sync_s": pip_sync,
-           "pip_mount_roll_deg": pip_roll, "pip_mount_mirrored": mirrored}
+           "pip_aspect": pip_aspect, "pip_sync_s": pip_sync}
     changed = any(new[k] != getattr(cfg, k) for k in new)
     for k, v in new.items():
         setattr(cfg, k, v)

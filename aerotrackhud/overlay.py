@@ -36,9 +36,8 @@ Two surfaces, ONE design (the web mirror lives in web/src/App.jsx and must agree
   * upper-right PICTURE-FRAME PiP (only when the run carries raw .insv masters): a perspective view warped
     out of the dual fisheye by virtcam, oriented by the pilot's persisted look direction (config
     pip_yaw_deg / pip_pitch_deg — body-fixed like a real mounted camera: the horizon banks with the aircraft),
-    magnified by pip_zoom and widened at fixed focal by pip_aspect; the lens MOUNTS are the idealized
-    back-to-back guess trimmed by the pilot's Seam roll / Mirror edits (footage cannot measure them — see
-    virtcam's docstring). Strictly less than 1/3 of the frame width, drop
+    magnified by pip_zoom and widened at fixed focal by pip_aspect; the lens MOUNT is factory-calibrated
+    per unit inside each .insv's trailer calibration (virtcam.factory_bases reads it). Strictly less than 1/3 of the frame width, drop
     shadow + rounded corners; its decode window is the PAIRED raw segment shifted by the measured
     footage<->footage offset K plus the pilot's pip_sync_s fine-adjust, so PiP content and main footage are the
     same instants. The web mirror renders this in a fragment shader over two <video> textures (live).
@@ -812,11 +811,9 @@ def render_clips(run_dir: str) -> list:
     vcfg = gdoc.get("virtcam")
     lut = None
     if vcfg and vcfg.get("lenses"):
-        # stored bases are exactly DEFAULT_BASES; the pilot's mount knobs (config) transform lens B at use
-        # time — identical math to web/src mountBasis(), so live preview and burned pixels agree by design.
-        lenses = [vcfg["lenses"][0],
-                  virtcam.mount_basis(vcfg["lenses"][1], cfg.pip_mount_roll_deg, cfg.pip_mount_mirrored)]
-        lut = virtcam.source_lut(lenses, int(vcfg["src_w"]), int(vcfg["src_h"]),
+        # stored bases are final (factory mount applied at analysis time by gps.py) — burn and browser
+        # consume the exact same numbers, so live preview and burned pixels agree by construction.
+        lut = virtcam.source_lut(vcfg["lenses"], int(vcfg["src_w"]), int(vcfg["src_h"]),
                                  cfg.pip_yaw_deg, cfg.pip_pitch_deg, cfg.pip_zoom, cfg.pip_aspect,
                                  round(virtcam.IMG * k * _SS))
 
