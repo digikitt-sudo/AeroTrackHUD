@@ -575,10 +575,12 @@ void main(){
     float tfa = acos(clamp(cA,-1.0,1.0)), ra = max(length(wa), 1e-9);       // equidistant: rs = f_dec*theta
     float tfb = acos(clamp(dot(d,uAx1),-1.0,1.0)), rb = max(length(wb), 1e-9);
     vec2 pxA = cc + wa*(uFdec.x*tfa/ra), pxB = cc + wb*(uFdec.y*tfb/rb);
-    // feather weight for lens A — identical formula to virtcam.blend_weight: margins g_k = half_fov_k - theta_k,
-    // ratio clamped to [0,1], smoothstep. Only-A rays clamp to 1, only-B to 0; across the overlap band it ramps.
+    // feather weight for lens A — identical formula to virtcam.blend_weight: margins g_k = half_fov_k - theta_k.
+    // PIECEWISE on purpose (same bug, same fix as Python): off-band the bare ratio must not be clipped blindly —
+    // ga+gb flips sign around -axis_A and neg/neg would mis-saturate to 'all lens A' -> black wedge over half
+    // the sphere. Only-A rays -> 1, only-B -> 0; inside the band (both margins positive) smoothstep ramps on ga/(ga+gb).
     float ga = uHf.x - degrees(tfa), gb = uHf.y - degrees(tfb);
-    float rr = clamp(ga/(ga+gb), 0.0, 1.0), wA = rr*rr*(3.0-2.0*rr);
+    float rr = gb <= 0.0 ? 1.0 : (ga <= 0.0 ? 0.0 : ga / (ga + gb)), wA = rr*rr*(3.0-2.0*rr);
     vec3 rgb = bl(uTA, pxA)*wA + bl(uTB, pxB)*(1.0-wA);     // fade across the band — virtcam.warp_frame mixes too
     float aIn = cover(f, vec4(uImg.xy+vec2(uBw), uImg.zw-vec2(uBw)), max(uRad-uBw, 0.5));
     float ring = clamp(aImg - aIn, 0.0, 1.0);               // thin light border (the "picture frame")

@@ -171,13 +171,17 @@ def blend_weight(theta_a: np.ndarray, hA_deg: float, theta_b: np.ndarray, hB_deg
     """FEATHER weight w in [0,1] for lens A (browser shader computes the identical formula). Each lens sees
     out to its own half_fov; with opposed axes the directions BOTH cover form a band ~ (hA+hB-180) deg wide
     around the seam circle. Margins g_k = h_k - theta_k say how deep a ray sits inside each lens's reach:
-    only-A -> ratio > 1 clamps to w=1, only-B -> ratio < 0 clamps to 0, and across the true overlap band
-    the smoothstep ramps — content fades from one lens into the other instead of snapping at a hard cut.
-    (A few corner directions sit inside neither reach; there both margins are negative and the source is
-    black disk-corner anyway, so whatever weight falls out multiplies black.)"""
+    only-A -> w=1, only-B -> w=0, and across the true overlap band (both margins positive) the smoothstep
+    ramps on ga/(ga+gb) — content fades from one lens into the other instead of snapping at a hard cut.
+    The saturation is PIECEWISE on purpose: off-band the bare ratio must NOT be clipped blindly, because
+    ga+gb = (hA+hB)-(theta_a+theta_b) and theta_a+theta_b sweeps ~[178°,182°] over the sphere — its sign
+    flips around -axis_A, where neg/neg would clip to a huge POSITIVE ratio and mis-saturate to 'all lens
+    A' for rays far outside A's reach: an entire black wedge around lens B's pole (the exact bug this
+    replaced). (A few corner directions sit inside neither reach; there the source is black disk-corner
+    anyway, so whatever weight falls out multiplies black.)"""
     ga = hA_deg - np.degrees(theta_a)
     gb = hB_deg - np.degrees(theta_b)
-    r = np.clip(ga / (ga + gb), 0.0, 1.0)
+    r = np.where(gb <= 0.0, 1.0, np.where(ga <= 0.0, 0.0, ga / (ga + gb)))
     return r * r * (3.0 - 2.0 * r)
 
 
