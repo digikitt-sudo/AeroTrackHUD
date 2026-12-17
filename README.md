@@ -7,8 +7,10 @@ then you fine-tune), floats an interactive HUD over the whole stitched timeline 
 confirm the alignment it burns the SAME HUD into deterministic takeoff / landing / cruise highlights. When
 the run folder also holds raw Insta360 masters (`.insv`), their embedded IMU becomes MEASURED bank/pitch/g —
 fitted against the track with evidence gates, never assumed — and their dual fisheye video becomes a
-pilot-steered PERSPECTIVE picture-in-picture steerable, zoomable and resizable live; its lens MOUNT ships
-factory-calibrated inside every .insv (per-lens yaw/pitch tilt angles the parser reads), and BOTH lenses
+pilot-steered PERSPECTIVE picture-in-picture steerable, zoomable and resizable live; its lens mount TILT ships
+factory-calibrated inside every .insv (per-lens yaw/pitch tilt angles the parser reads), while the two mount
+degrees of freedom footage CANNOT reveal (aft-lens roll about its own axis, storage chirality) are honest pilot
+knobs; BOTH lenses
 feed every PiP pixel with a feathered blend weight, so content crossing the seam between the two hemispheres
 fades across the true overlap band — ONCE, in the right place.
 
@@ -49,7 +51,10 @@ flight_video.mp4 (+ more files → stitched full.mp4)   track.csv (ForeFlight lo
          the seam doubling this replaces. Deliberately NOT refined from footage: the sky both lenses share is
          a razor-thin band of smooth content — synthetic-scene tests proved no mount shift is distinguishable
          there, so any footage-"measured" residual would be fabricated (Studio trusts these same numbers too).
-         Both lenses feed every pixel and one blend weight smoothsteps across the true overlap band, so
+         What NO file carries and footage cannot reveal — lens B's roll about its own axis and its storage
+         chirality — are two honest pilot knobs (Seam roll / Mirror aft lens), applied at use time with identical
+         math on both surfaces. Both lenses feed every pixel and one blend weight smoothsteps across the true
+         overlap band, so
          content FADES across the seam instead of snapping at a hard cut. Body-fixed like a real mounted
          camera: the PiP horizon banks with the aircraft
                                       │
@@ -133,6 +138,10 @@ re-burns all of them.
   the sky both lenses share is a razor-thin band of smooth content, and synthetic-scene tests proved every
   candidate shift correlates just as well as the truth there. A footage-"measured" residual would be noise
   dressed as data, so it is refused outright; the factory numbers stand (exactly what Insta360 Studio trusts).
+- Two mount degrees of freedom are in NO file and unmeasurable from footage by the same proof: lens B's ROLL about
+  its own axis and its storage CHIRALITY (is its u-axis flipped?). They are honest pilot knobs — pip_mount_roll_deg
+  rotates the stored aft basis, pip_mount_mirrored negates its right vector — applied at use time on both surfaces,
+  dialed against real content where it crosses the seam.
 - PiP zoom magnifies at the SAME focal — it never fabricates detail.
 - No-fix sentinel altitudes are dropped and counted; channels blank out when coverage lapses >5 s — never invented.
 - Runway geometry comes from the real OurAirports dataset (TRUE bearings), cached per run as `field.json`.

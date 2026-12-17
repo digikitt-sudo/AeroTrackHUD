@@ -12,19 +12,23 @@ Fisheye radial model CONFIRMED equidistant (rs = f_dec * theta): a landmark visi
 168.5 deg of off-axis angle under this model vs 141 deg for orthographic — equidistant wins. The per-lens
 radial scale comes straight from the parsed calibration: f_dec = (frame/2) / radians(half_fov_deg).
 
-MOUNT MODEL: the mount IS in the file — every .insv trailer carries factory-calibrated per-lens calibration
-groups (legacy [focal, cx, cy, yaw°, pitch°, half_fov°] and MEI-extended shapes alike carry the two angles):
-each lens's tilt against a shared canonical (IMU-chip) frame. The aft lens's 180° flip about canonical Y is
-NOT one of those numbers (no small angle encodes it); virtcam applies the convention factory_bases() =
-R_k = Ry(180° if aft)·Ry(yaw)·Rx(pitch), the exact composition an independent open-source X5 pipeline uses
-to reproduce Studio output. GAUGE: body
-frame := lens A's image frame — F̂ = axis_A, D̂ = down_A; lens A's basis is therefore exactly
-DEFAULT_BASES[0] forever (a gauge constant, not a guess), and the factory angles only ever say how lens B
-hangs relative to it (~1.7° off ideal back-to-back on real units — exactly the size of the seam doubling
-this replaced). DEFAULT_BASES[1] survives only as the honest fallback when a file carries no mount block.
-The view direction is BODY-fixed like a real mounted camera: when the aircraft banks, the PiP horizon
-banks. That is why virtcam needs no attitude channels at all — the footage content already moves with
-attitude.
+MOUNT MODEL: the mount IS largely in the file — every .insv trailer carries factory-calibrated per-lens
+calibration groups (legacy [focal, cx, cy, yaw°, pitch°, half_fov°] and MEI-extended shapes alike carry the
+two angles): each lens's tilt against a shared canonical (IMU-chip) frame. The aft lens's 180° flip about
+canonical Y is NOT one of those numbers (no small angle encodes it); virtcam applies the convention
+factory_bases() = R_k = Ry(180° if aft)·Ry(yaw)·Rx(pitch), the exact composition an independent open-source
+X5 pipeline uses to reproduce Studio output. GAUGE: body frame := lens A's image frame — F̂ = axis_A,
+D̂ = down_A; lens A's basis is therefore exactly DEFAULT_BASES[0] forever (a gauge constant, not a guess),
+and the factory angles only ever say how lens B hangs relative to it (~1.7° off ideal back-to-back on real
+units — exactly the size of the seam doubling this replaced). DEFAULT_BASES[1] survives only as the honest
+fallback when a file carries no mount block. TWO mount degrees of freedom are NOT in any file and CANNOT be
+measured from footage (the shared sky band is too thin and its content too smooth — synthetic-scene tests
+proved every candidate scores as well as the truth there): lens B's ROLL about its own axis and its storage
+CHIRALITY (whether its u-axis is flipped relative to the model). They are honest pilot knobs —
+pip_mount_roll_deg / pip_mount_mirrored — applied at USE time by mount_basis() on top of whatever basis the
+doc stores, so burn and browser run identical math and undo is just dialing back. The view direction is
+BODY-fixed like a real mounted camera: when the aircraft banks, the PiP horizon banks. That is why virtcam
+needs no attitude channels at all — the footage content already moves with attitude.
 
 Everything downstream (burn + browser) consumes ONE precomputed gather map per run (source_lut): every pixel
 of the perspective canvas -> bilinear weights into BOTH lens disks plus one blend weight, so content fades
@@ -87,6 +91,21 @@ DEFAULT_BASES = [
     {"axis": [1.0, 0.0, 0.0], "right": [0.0, 1.0, 0.0], "down": [0.0, 0.0, 1.0]},   # forward lens (gauge)
     {"axis": [-1.0, 0.0, 0.0], "right": [0.0, -1.0, 0.0], "down": [0.0, 0.0, 1.0]},  # aft lens
 ]
+
+
+def mount_basis(b: dict, roll_deg: float, mirrored: bool) -> dict:
+    """The stored basis (factory or idealized) as the pilot's knobs make it REAL — applied at USE time by
+    overlay.render_clips and mirrored exactly by web/src mountBasis(), so live preview and burned clips can
+    never diverge. Mirror negates the lens's right vector first (storage chirality), then roll rotates the
+    pair about the lens axis by Rodrigues: v' = v·cos δ + (axis×v)·sin δ. With axis⊥both, that works out to
+    right' = c·r0 + s·d0 and down' = −s·r0 + c·d0 — identical to the web mirror."""
+    r0 = [-x for x in b["right"]] if mirrored else list(b["right"])
+    d0 = list(b["down"])
+    t = math.radians(float(roll_deg))
+    c, s = math.cos(t), math.sin(t)
+    return {**b, "axis": list(b["axis"]),
+            "right": [c * x + s * y for x, y in zip(r0, d0)],
+            "down": [-s * x + c * y for x, y in zip(r0, d0)]}
 
 
 def factory_bases(gA: dict, gB: dict) -> list:
@@ -168,9 +187,9 @@ def source_lut(lenses: list, src_w: int, src_h: int, yaw_deg: float, pitch_deg: 
     round(n_h*aspect) cols) -> bilinear weights (integer corners + fractions) into the hstacked decode frame
     [lens0 | lens1] FOR BOTH DISKS plus one feather weight per pixel. Resolution-independent by construction:
     qx/qy are normalized pinhole coords built from tan(FOV/2)/zoom per axis, and pixel centers sample at
-    (i+0.5)/n on both surfaces. Lens bases come from the doc (the per-unit factory mount angles parsed from
-    the trailer, or DEFAULT_BASES when a file carries none); lens mixing is blend_weight's smoothstep across
-    the overlap band."""
+    (i+0.5)/n on both surfaces. Lens bases come from the doc as already edited by mount_basis() at the call
+    site (factory angles + pilot roll/mirror knobs, or DEFAULT_BASES when a file carries no mount block);
+    lens mixing is blend_weight's smoothstep across the overlap band."""
     axis_v, right_v, down_v = view_basis(yaw_deg, pitch_deg)
     t_y = math.tan(math.radians(FOV_DEG / 2.0)) / zoom          # vertical half-extent in pinhole units
     t_x = t_y * aspect                                          # same focal -> wider canvas sees proportionally more

@@ -772,22 +772,27 @@ def process_run(run_dir):
                                  "duration": r["main_duration"], "k_s": r["k_s"], "lens_rel": rels})
             src_w, src_h = int(ok[0]["width"]), int(ok[0]["height"])
             cals = ok[0].get("calibration") or []
-            # The mount IS in the file: the first calibration entry whose TWO lens groups carry yaw/pitch
-            # factory angles pins lens B's frame against lens A (the gauge). This is per-unit factory data —
-            # real units sit ~1.7° off ideal back-to-back, which is exactly the seam doubling this replaces.
-            # It is deliberately NOT refined from footage: the sky both lenses share is a razor-thin band of
-            # smooth content — synthetic-scene tests proved no mount shift is distinguishable there, so any
-            # "measured" residual would be fabricated. Files/caches without a mount block fall back to the
-            # idealized guess, honestly labeled.
+            # The mount tilt IS in the file: the first calibration entry whose TWO lens groups carry yaw/pitch
+            # factory angles pins lens B's TILT against lens A (the gauge). This is per-unit factory data — real
+            # units sit ~1.7° off ideal back-to-back, which is exactly the seam doubling this replaces. It is
+            # deliberately NOT refined from footage: the sky both lenses share is a razor-thin band of smooth
+            # content — synthetic-scene tests proved no mount shift is distinguishable there, so any "measured"
+            # residual would be fabricated. What the file does NOT carry (lens B's roll about its own axis, its
+            # storage chirality) is equally unmeasurable and stays honest pilot knobs (pip_mount_roll_deg /
+            # pip_mount_mirrored), applied at USE time by virtcam.mount_basis on both surfaces. Files/caches
+            # without a mount block fall back to the idealized guess, honestly labeled.
             groups = next((c.get("lenses") or [] for c in cals
                            if len(c.get("lenses") or []) == 2
                            and all("yaw_deg" in g and "pitch_deg" in g for g in c["lenses"])), [])
             if len(groups) == 2:
                 bases = vc_mod.factory_bases(groups[0], groups[1])
                 lenses_doc = [{"half_fov_deg": float(g["half_fov_deg"]), **b} for g, b in zip(groups, bases)]
-                mount = {"ok": True, "note": "factory-calibrated per-unit mount angles from the trailer "
+                mount = {"ok": True, "note": "factory-calibrated per-unit mount tilt from the trailer "
                                              "calibration (lens A's image frame IS the body gauge); not "
-                                             "refined from footage — shared sky too thin to discriminate"}
+                                             "refined from footage — shared sky too thin to discriminate. "
+                                             "Lens B's roll about its own axis and storage chirality are NOT "
+                                             "in any file and unmeasurable — pilot knobs pip_mount_roll_deg / "
+                                             "pip_mount_mirrored, applied at use time"}
             else:
                 hfs = [float(l["half_fov_deg"]) for l in (cals[0].get("lenses") or []) if "half_fov_deg" in l] \
                     if cals else []

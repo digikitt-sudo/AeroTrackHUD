@@ -811,11 +811,13 @@ def render_clips(run_dir: str) -> list:
     vcfg = gdoc.get("virtcam")
     lut = None
     if vcfg and vcfg.get("lenses"):
-        # stored bases are final (per-unit factory mount angles parsed at analysis time by gps.py — the
-        # residual they leave is NOT measurable from footage on this rig, see virtcam) — burn and browser
-        # consume the exact same numbers, so live preview and burned pixels agree by construction. The
-        # feather mix across the overlap band happens identically on both surfaces.
-        lut = virtcam.source_lut(vcfg["lenses"], int(vcfg["src_w"]), int(vcfg["src_h"]),
+        # Stored bases carry the per-unit factory mount angles parsed at analysis time by gps.py; the two DOFs
+        # footage cannot reveal (lens B's roll about its own axis, its storage chirality) are pilot knobs applied
+        # HERE at use time — identical math to web/src mountBasis(), so live preview and burned pixels agree by
+        # construction. The feather mix across the overlap band happens identically on both surfaces.
+        lenses = [vcfg["lenses"][0],
+                  virtcam.mount_basis(vcfg["lenses"][1], cfg.pip_mount_roll_deg, cfg.pip_mount_mirrored)]
+        lut = virtcam.source_lut(lenses, int(vcfg["src_w"]), int(vcfg["src_h"]),
                                  cfg.pip_yaw_deg, cfg.pip_pitch_deg, cfg.pip_zoom, cfg.pip_aspect,
                                  round(virtcam.IMG * k * _SS))
 

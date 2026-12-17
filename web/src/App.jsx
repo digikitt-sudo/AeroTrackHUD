@@ -496,8 +496,9 @@ const signed = (v, d) => { const s = Number(v).toFixed(d); return Number(s) >= 0
 // virtcam exactly: pinhole ray -> barrel inverse by 48-iteration bisection -> equidistant fisheye projection
 // per lens, lens selected per pixel by hemisphere of that lens's axis, MANUAL bilinear at integer source
 // positions (NEAREST textures + texel-center convention) so both surfaces sample identical pixels.
-// Lens bases come straight from the doc — factory-calibrated per unit inside each .insv (virtcam.factory_bases);
-// nothing about the mount is a setting anymore.
+// Lens bases come straight from the doc — factory-calibrated per unit inside each .insv (virtcam.factory_bases).
+// The two mount DOFs footage cannot reveal (lens B's roll about its own axis, its storage chirality) are pilot
+// knobs: mountBasis() below applies them to lens B at use time with math IDENTICAL to virtcam.mount_basis.
 
 export const PIP_IMG = 384, PIP_PAD = 6, PIP_DX = 8, PIP_DY = 10, PIP_RAD = 8 // mirrors virtcam.py
 const PIP_FOV = 60.0                            // design FOV at zoom x1 (virtcam.FOV_DEG)
@@ -509,6 +510,21 @@ export const pipLeft = (a) => 1920 - 42 - (PIP_PAD + pipImgW(a))   // ...left: i
 
 // look-direction presets: [yaw deg right of nose, pitch deg up] — body-fixed like a real mounted camera
 export const PIP_VIEWS = { fwd: [0, 0], left: [-90, 0], right: [90, 0], aft: [180, 0] }
+
+// pilot mount edits applied to lens B's stored (factory) frame: mirror negates its right vector (storage
+// chirality), THEN roll rotates the pair about the lens axis. Apply persists these knob VALUES as config
+// (pip_mount_roll_deg / pip_mount_mirrored); virtcam.mount_basis applies the identical transform at burn
+// time, so live preview and burned clips can never diverge.
+export function mountBasis(b, rollDeg, mirrored) {
+  const r0 = mirrored ? b.right.map((x) => -x) : b.right.slice()
+  const d0 = b.down.slice()
+  const t = (rollDeg * Math.PI) / 180, c = Math.cos(t), s = Math.sin(t)
+  // EXACTLY virtcam.mount_basis: right' = c·r0 + s·d0 and down' = −s·r0 + c·d0 (the old knob era shipped a
+  // swapped-axis variant of this line — at roll 0 it returned down'=right; that parity bug is what this mirrors)
+  return { ...b, axis: b.axis.slice(),
+           right: r0.map((x, i) => c * x + s * d0[i]),
+           down: r0.map((x, i) => -s * x + c * d0[i]) }
+}
 
 // mirror of virtcam.view_basis: axes of the virtual camera in body coords (F,R,D), right = cross(axis, up)
 function viewBasis(yawDeg, pitchDeg) {
@@ -610,7 +626,7 @@ function VirtPip({ vref, name, vc, pip, onSteer }) {
     dirtyRef.current = true
   }, [])
 
-  useEffect(() => { dirtyRef.current = true }, [pip.yaw, pip.pitch, pip.zoom, pip.aspect, pip.sync, vc]) // live knobs (vc is a fresh object when the analysis re-ran)
+  useEffect(() => { dirtyRef.current = true }, [pip.yaw, pip.pitch, pip.zoom, pip.aspect, pip.sync, vc]) // live knobs + pilot mount edits (vc is a fresh object whenever they move)
 
   function tick() {
     const v = vref.current, a = aRef.current, b = bRef.current, cv = canvasRef.current
@@ -717,7 +733,7 @@ function VirtPip({ vref, name, vc, pip, onSteer }) {
   )
 }
 
-function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, preview, onPreviewDone, pip, onPip }) {
+function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, preview, onPreviewDone, pip, onPip, mount, onMount }) {
   const tlRef = useRef(0) // last playhead position (global stitched seconds)
   const dragRef = useRef(null) // pointer-drag origin while steering the camera
   // LIVE clock alignment: display time of each fix = raw_t + current estimate — no re-analysis needed.
@@ -916,6 +932,16 @@ function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, prev
             <button onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync + 0.25).toFixed(2))) })}>+</button>
           </div>
         </label>
+        {/* the two mount degrees of freedom footage CANNOT reveal (razor-thin lens overlap): roll about the
+            aft axis + storage chirality — pilot-set, live here, persisted by Apply (see virtcam.py) */}
+        <label className="field"><span>Seam roll (°)</span>
+          <div className="stepper">
+            <button onClick={() => onMount({ roll: +(mount.roll - 5).toFixed(1) })}>−</button>
+            <input type="number" step="any" value={mount.roll} onChange={(e) => onMount({ roll: Number(e.target.value) })} />
+            <button onClick={() => onMount({ roll: +(mount.roll + 5).toFixed(1) })}>+</button>
+          </div>
+        </label>
+        <button className={mount.mirrored ? 'on' : ''} title="The aft lens is stored left-right flipped — negate its right vector (fixes content that flows backwards across the seam)" onClick={() => onMount({ mirrored: !mount.mirrored })}>Mirror aft lens</button>
       </>)}
     </div>
     </>
@@ -958,6 +984,7 @@ function RunDetail({ name, back }) {
   const [headV, setHeadV] = useState(null)
   const [zoomV, setZoomV] = useState(null)
   const [pipV, setPipV] = useState(null) // perspective PiP knobs {yaw,pitch,zoom,aspect,sync} (live; Apply persists)
+  const [mountV, setMountV] = useState(null) // pilot lens-B mount edits {roll, mirrored} (live; Apply persists)
   const offCur = offV ?? cfg?.gps_offset_s ?? detail?.gps?.clock?.offset_s ?? 0
   const tailCur = tailV ?? cfg?.tail_s ?? TAIL_S
   const headCur = headV ?? cfg?.head_s ?? HEAD_S
@@ -965,14 +992,20 @@ function RunDetail({ name, back }) {
   const pipCur = { yaw: pipV?.yaw ?? cfg?.pip_yaw_deg ?? 0, pitch: pipV?.pitch ?? cfg?.pip_pitch_deg ?? 0,
                    zoom: pipV?.zoom ?? cfg?.pip_zoom ?? 1, aspect: pipV?.aspect ?? cfg?.pip_aspect ?? 1,
                    sync: pipV?.sync ?? cfg?.pip_sync_s ?? 0 }
-  // the virtcam doc is FINAL as stored (factory mount applied at analysis time) — both surfaces consume
-  // the exact same numbers, so live preview and burned clips agree by construction.
-  const vcEff = detail?.gps?.virtcam || null
+  const mountCur = { roll: mountV?.roll ?? cfg?.pip_mount_roll_deg ?? 0, mirrored: mountV?.mirrored ?? !!cfg?.pip_mount_mirrored }
+  // the stored virtcam doc carries the factory mount TILT as parsed; the two unmeasurable DOFs (lens B's roll
+  // about its own axis, its storage chirality) are applied HERE at use time — identical math to
+  // virtcam.mount_basis at burn time, so live preview and burned clips agree by construction.
+  const vcEff = useMemo(() => {
+    const v = detail?.gps?.virtcam || null
+    if (!v?.lenses) return v
+    return { ...v, lenses: [v.lenses[0], mountBasis(v.lenses[1], mountCur.roll, mountCur.mirrored)] }
+  }, [detail, mountCur.roll, mountCur.mirrored])
 
   async function applySettings() {
     try {
-      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur), pip_yaw_deg: Number(pipCur.yaw), pip_pitch_deg: Number(pipCur.pitch), pip_zoom: Number(pipCur.zoom), pip_aspect: Number(pipCur.aspect), pip_sync_s: Number(pipCur.sync) })
-      setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null)
+      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur), pip_yaw_deg: Number(pipCur.yaw), pip_pitch_deg: Number(pipCur.pitch), pip_zoom: Number(pipCur.zoom), pip_aspect: Number(pipCur.aspect), pip_sync_s: Number(pipCur.sync), pip_mount_roll_deg: Number(mountCur.roll), pip_mount_mirrored: !!mountCur.mirrored })
+      setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null); setMountV(null)
       setDetail(null) // re-analysis started -> clear so the poll effect tracks the new job
       setReload((r) => r + 1)
     } catch (e) { setErr(String(e)) }
@@ -1030,9 +1063,9 @@ function RunDetail({ name, back }) {
       {gps && detail.full && (
         <div className="clip-card" style={{ borderLeftColor: '#f97316' }}>
           <h3 style={{ marginTop: 0 }}>🎬 Full footage — live HUD</h3>
-          <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} vc={vcEff} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} pip={pipCur} onPip={(patch) => setPipV({ ...pipCur, ...patch })} />
+          <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} vc={vcEff} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} pip={pipCur} onPip={(patch) => setPipV({ ...pipCur, ...patch })} mount={mountCur} onMount={(patch) => setMountV({ ...mountCur, ...patch })} />
           <p className="hint" style={{ margin: '6px 0 0' }}>
-            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the row BELOW the footage: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources. The lens MOUNT is not a setting — each .insv carries its own factory-calibrated per-lens mount angles and the pipeline applies them, so content continues across the seam out of the box. Apply persists everything and re-burns.</p>
+            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the row BELOW the footage: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources. The lens mount TILT ships factory-calibrated inside each .insv and the pipeline applies it, but if overlap content still kinks at the seam, nudge Seam roll or toggle Mirror aft lens — footage cannot measure those two mount degrees of freedom (the lenses share only a razor-thin band), so they are yours to dial against real content. Apply persists everything and re-burns.</p>
           <div className="settings">
             <label className="field"><span>Clock offset (s)</span>
               <div className="stepper">
@@ -1063,8 +1096,8 @@ function RunDetail({ name, back }) {
               </div>
             </label>
             <button className="primary" style={{ marginTop: 0 }} onClick={applySettings}>Apply &amp; re-burn</button>
-            {(offV != null || tailV != null || headV != null || zoomV != null || pipV != null) && (
-              <button className="link" onClick={() => { setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null) }}>discard</button>
+            {(offV != null || tailV != null || headV != null || zoomV != null || pipV != null || mountV != null) && (
+              <button className="link" onClick={() => { setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null); setMountV(null) }}>discard</button>
             )}
           </div>
         </div>
