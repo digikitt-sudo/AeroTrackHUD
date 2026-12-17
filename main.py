@@ -5,19 +5,25 @@ Usage:
     python main.py <flight_video.mp4|.insv> [more files ...] [--run-name NAME]
                    [--offset 12.5] [--tail 180] [--head 60] [--zoom 1]
                    [--pip-yaw 0] [--pip-pitch 0] [--pip-zoom 1] [--pip-aspect 1] [--pip-sync 0]
-                   [--pip-mount-roll 0] [--pip-mirror / --no-pip-mirror] [--seam-shift 0] [--audio main|raw]
+                   [--focal 593] [--rim 968] [--inside-yaw 0] [--inside-pitch 0] [--inside-cx 0] [--inside-cy 0]
+                   [--pip-mount-roll 0] [--pip-mirror / --no-pip-mirror] [--seam 90] [--seam-search 3.7]
+                   [--feather 1] [--colour 1] [--audio main|raw]
 
 Multiple MAIN (mp4) inputs are stitched into ONE continuous timeline (segment offsets accumulate) —
 e.g. a flight recorded across two split files. Raw .insv masters may ride along: they are never stitched,
 their embedded IMU becomes measured bank/pitch/g once attitude.fit gates pass (paired to the mains by clip
 order), and their dual-fisheye video becomes the pilot-steered perspective PiP (--pip-yaw/--pip-pitch =
 degrees right/up of the nose to look; --pip-zoom magnifies; --pip-aspect widens at fixed focal; body-fixed
-like a real mounted camera — the lens mount TILT is not a setting: it ships factory-calibrated inside each
-.insv and the pipeline reads it; but lens B's roll about its own axis (--pip-mount-roll), the storage chirality
-flip of BOTH tracks (--pip-mirror / --no-pip-mirror), and WHERE the cut line between the lenses falls
-(--seam-shift, positive = forward lens A wins more directions) are NOT in any file and unmeasurable from
-footage, so they are honest pilot knobs applied at use time; --pip-sync fine-adjusts time between the two
-sources; --audio picks which mic burned clips carry).
+like a real mounted camera). The stitcher's tuning knobs mirror the reference tuner (defaults and ranges
+are ITS PARAMS): --focal is THE lens scale in px per radian normalized to 2000 px wide (tune it FIRST,
+until distant things like the horizon meet across the seam); --rim each image circle's usable radius;
+--inside-yaw/--inside-pitch tilt the inside lens if content is still offset; --pip-mount-roll twists its
+frame; --inside-cx/--inside-cy shift its disk center; --seam centers the candidate band the cut routes
+through; --feather is edge softness; --colour matching strength; --seam-search how far the cut may steer
+around objects; --pip-mirror flips both tracks' chirality. The seam CURVE itself (where the two copies
+hand off, per azimuth) is MEASURED from sampled footage frames under those knobs and frozen into
+gps_track.json — re-estimated whenever Apply persists new ones; --pip-sync fine-adjusts time between the
+two sources; --audio picks which mic burned clips carry.
 The pilot's ForeFlight track
 log must be in the run dir as track*.csv before the pipeline runs (drop it in, then re-run). Ground height
 is NOT a flag: terrain sampled along the flown path grounds AGL, falling back to the looked-up airport elevation.
@@ -48,9 +54,18 @@ def main(argv=None):
     parser.add_argument("--pip-zoom", dest="pip_zoom", type=float, default=None, help="Perspective PiP zoom multiplier on both axes (default 1; >1 magnifies)")
     parser.add_argument("--pip-aspect", dest="pip_aspect", type=float, default=None, help="Perspective PiP canvas aspect w/h (default 1; presets: 1.333 = 4:3, 1.778 = 16:9) — widens the view at the SAME focal")
     parser.add_argument("--pip-sync", dest="pip_sync", type=float, default=None, help="Fine time adjust between the main footage and the raw fisheye source in seconds (default 0): shared content must land in step across the seam")
-    parser.add_argument("--pip-mount-roll", dest="pip_mount_roll", type=float, default=None, help="Rotate the aft lens's stored frame about its own axis by this many degrees (default 0) — footage cannot measure this mount degree of freedom, so you dial it against real content")
+    parser.add_argument("--focal", dest="focal", type=float, default=None, help="THE lens scale: px per radian normalized to a 2000-px-wide image (default 593): if distant things like the horizon and buildings do not MEET across the seam, tune this FIRST — it is what aligns them")
+    parser.add_argument("--rim", dest="rim", type=float, default=None, help="Usable image-circle radius in the same units (default 968): beyond it — the chromatic blue rim — no lens ever speaks")
+    parser.add_argument("--inside-yaw", dest="inside_yaw", type=float, default=None, help="Inside lens tilt fine-tune: tips its axis toward body-left (degrees, default 0) — content still offset after the scale is right? dial this")
+    parser.add_argument("--inside-pitch", dest="inside_pitch", type=float, default=None, help="Inside lens tilt fine-tune: tips its axis down (degrees, default 0)")
+    parser.add_argument("--inside-cx", dest="inside_cx", type=float, default=None, help="Inside-lens disk center X offset as a fraction of the disk half-width (default 0, ±0.03 max)")
+    parser.add_argument("--inside-cy", dest="inside_cy", type=float, default=None, help="Inside-lens disk center Y offset as a fraction of the disk half-width (default 0, ±0.03 max)")
+    parser.add_argument("--pip-mount-roll", dest="pip_mount_roll", type=float, default=None, help="Twist the aft lens's stored frame about its own axis by this many degrees (default 0) — footage cannot measure this mount degree of freedom, so you dial it against real content")
     parser.add_argument("--pip-mirror", dest="pip_mirror", action=argparse.BooleanOptionalAction, default=None, help="Both lens tracks are stored left-right flipped: negate their right vectors (fixes content that flows backwards across the seam)")
-    parser.add_argument("--seam-shift", dest="seam_shift", type=float, default=None, help="Bias the CUT line between the lenses (degrees; positive = forward lens A wins more directions). Roll/mirror cannot move this line — only a bias can")
+    parser.add_argument("--seam", dest="seam_deg", type=float, default=None, help="Center of the candidate band the estimator routes the cut through (degrees off the nose axis, default 90; higher favours the nose lens). Changing this re-measures the curve")
+    parser.add_argument("--seam-search", dest="seam_search", type=float, default=None, help="Half-width of the band the seam estimator may route the cut through (degrees, default 3.7): wider = more freedom to steer around the strut/head/hands")
+    parser.add_argument("--feather", dest="feather", type=float, default=None, help="Width of the linear blend ramp across the cut line in degrees (default 1) — edge softness")
+    parser.add_argument("--colour", dest="colour", type=float, default=None, help="Strength 0..1.5 of the seam-local colour-step correction (default 1): both copies pushed toward their mean along the seam")
     parser.add_argument("--audio", dest="audio_source", choices=["main", "raw"], default=None, help="Which mic burned clips carry: main = the mp4 footage's own track (default); raw = the paired .insv master's audio, time-mapped like its video")
     args = parser.parse_args(argv)
 
@@ -83,12 +98,30 @@ def main(argv=None):
         cfg.pip_aspect = args.pip_aspect
     if args.pip_sync is not None:
         cfg.pip_sync_s = args.pip_sync
+    if args.focal is not None:
+        cfg.pip_focal = args.focal
+    if args.rim is not None:
+        cfg.pip_rim = args.rim
+    if args.inside_yaw is not None:
+        cfg.pip_b_yaw_deg = args.inside_yaw
+    if args.inside_pitch is not None:
+        cfg.pip_b_pitch_deg = args.inside_pitch
+    if args.inside_cx is not None:
+        cfg.pip_b_cx = args.inside_cx
+    if args.inside_cy is not None:
+        cfg.pip_b_cy = args.inside_cy
     if args.pip_mount_roll is not None:
         cfg.pip_mount_roll_deg = args.pip_mount_roll
     if args.pip_mirror is not None:
         cfg.pip_mount_mirrored = args.pip_mirror
-    if args.seam_shift is not None:
-        cfg.pip_seam_shift_deg = args.seam_shift
+    if args.seam_deg is not None:
+        cfg.pip_seam_deg = args.seam_deg
+    if args.seam_search is not None:
+        cfg.pip_seam_search_deg = args.seam_search
+    if args.feather is not None:
+        cfg.pip_feather_deg = args.feather
+    if args.colour is not None:
+        cfg.pip_colour = args.colour
     if args.audio_source is not None:
         cfg.audio_source = args.audio_source
     save_run_config(run_dir, cfg)

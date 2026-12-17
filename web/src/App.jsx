@@ -494,12 +494,15 @@ const signed = (v, d) => { const s = Number(v).toFixed(d); return Number(s) >= 0
 // right edge ALWAYS lands on the frame margin (design x=1878); canvas adds PAD padding + DX/DY drop-shadow
 // offset and RAD rounded corners; positioned directly below the card band. The fragment shader reproduces
 // virtcam exactly: pinhole ray -> barrel inverse by 48-iteration bisection -> equidistant fisheye projection
-// per lens, each direction rendered by ONE lens (argmin of off-axis angle — select_weight mirror), MANUAL
-// bilinear at integer source positions (NEAREST textures + texel-center convention) so both surfaces sample
-// identical pixels. Lens bases come straight from the doc — factory-calibrated per unit inside each .insv
-// (virtcam.factory_bases). What footage cannot reveal (the chirality flip of BOTH tracks, lens B's roll about
-// its own axis, and the cut-line bias) are pilot knobs: editBases()/mountBasis() below apply them at use time
-// with math IDENTICAL to virtcam.edit_bases; uBias carries pip_seam_shift_deg into select_weight's mirror.
+// per lens (focal px/radian normalized to a 2000-px image, rim-trimmed) -> gain match -> feather ramp around
+// the FROZEN seam curve (a table texture: cut angle + colour step per azimuth bin, measured from footage by
+// virtcam.estimate_seam under the CURRENT knobs — no live shift knob anymore) -> colour-step correction with
+// falloff — MANUAL 16-tap Mitchell–Netravali cubic gather at integer source positions with reflect_101 index
+// folding (NEAREST textures + texel-center convention), an exact mirror of virtcam.gather_cubic. The CANONICAL
+// frame is the nose lens's image frame (x̂=nose-right, ŷ=down, ẑ=nose-axis); the inside lens hangs EXACTLY
+// back-to-back with it — rows of F=diag(−1,1,−1) at zero knobs. What footage cannot pin down exactly
+// (residual tilt/twist, disk-center offset, storage chirality) are pilot knobs: editBases() below applies
+// math IDENTICAL to virtcam.edit_bases; uGain/uFeat/uColour/uOff/uFocal/uRim carry the knobs into the shader.
 
 export const PIP_IMG = 384, PIP_PAD = 6, PIP_DX = 8, PIP_DY = 10, PIP_RAD = 8 // mirrors virtcam.py
 const PIP_FOV = 60.0                            // design FOV at zoom x1 (virtcam.FOV_DEG)
@@ -512,57 +515,73 @@ export const pipLeft = (a) => 1920 - 42 - (PIP_PAD + pipImgW(a))   // ...left: i
 // look-direction presets: [yaw deg right of nose, pitch deg up] — body-fixed like a real mounted camera
 export const PIP_VIEWS = { fwd: [0, 0], left: [-90, 0], right: [90, 0], aft: [180, 0] }
 
-// pilot mount edits applied to lens B's stored (factory) frame: mirror negates its right vector (storage
-// chirality), THEN roll rotates the pair about the lens axis. Apply persists these knob VALUES as config
-// (pip_mount_roll_deg / pip_mount_mirrored); virtcam.mount_basis applies the identical transform at burn
-// time, so live preview and burned clips can never diverge. editBases below is the full edit: chirality
-// flips BOTH tracks (one firmware convention), roll edits only lens B — lens A's frame IS the body gauge.
-export function mountBasis(b, rollDeg, mirrored) {
-  const r0 = mirrored ? b.right.map((x) => -x) : b.right.slice()
-  const d0 = b.down.slice()
-  const t = (rollDeg * Math.PI) / 180, c = Math.cos(t), s = Math.sin(t)
-  // EXACTLY virtcam.mount_basis: right' = c·r0 + s·d0 and down' = −s·r0 + c·d0 (the old knob era shipped a
-  // swapped-axis variant of this line — at roll 0 it returned down'=right; that parity bug is what this mirrors)
-  return { ...b, axis: b.axis.slice(),
-           right: r0.map((x, i) => c * x + s * d0[i]),
-           down: r0.map((x, i) => -s * x + c * d0[i]) }
+// mirror of virtcam.edit_bases: the inside lens's frame is the ROWS of M = rot·F with F=diag(-1,1,-1) (the
+// exact back-to-back flip) and rot = Rz(roll)·Rx(pitch)·Ry(yaw) about the CANONICAL axes — yaw tips the aft
+// axis toward body-right, pitch down, roll twists about the nose axis (exactly as the tuner's sliders label
+// them). The nose basis is the gauge constant; mirrored negates BOTH lenses' right vectors. At zero knobs
+// this reproduces DEFAULT_BASES exactly; Apply persists the knob VALUES and virtcam.edit_bases applies the
+// identical transform at burn time, so live preview and burned clips can never diverge.
+export function editBases(lenses, m) {
+  const rad = (x) => (x * Math.PI) / 180
+  const cy = Math.cos(rad(m.byaw)), sy = Math.sin(rad(m.byaw))
+  const cp = Math.cos(rad(m.bpitch)), sp = Math.sin(rad(m.bpitch))
+  const cg = Math.cos(rad(m.roll)), sg = Math.sin(rad(m.roll))
+  // rot = Rz(roll) @ Rx(pitch) @ Ry(yaw), exactly virtcam._rz @ _rx @ _ry (hand-multiplied, no matrix lib)
+  const mm = (A, B) => A.map((r) => r.map((_, j) => r[0] * B[0][j] + r[1] * B[1][j] + r[2] * B[2][j]))
+  const rot = mm(mm([[cg, -sg, 0], [sg, cg, 0], [0, 0, 1]], [[1, 0, 0], [0, cp, -sp], [0, sp, cp]]),
+                 [[cy, 0, sy], [0, 1, 0], [-sy, 0, cy]])
+  const F = [-1, 1, -1]   // the flip: M[i][j] = rot[i][j]·F[j] — right=row0, down=row1, axis=row2
+  let inside = { axis: rot[2].map((x, j) => x * F[j]), right: rot[0].map((x, j) => x * F[j]), down: rot[1].map((x, j) => x * F[j]) }
+  let nose = lenses[0]
+  if (m.mirrored) {
+    nose = { ...nose, right: nose.right.map((x) => -x) }
+    inside = { ...inside, right: inside.right.map((x) => -x) }
+  }
+  return [nose, inside]
 }
 
-// mirror of virtcam.edit_bases: the chirality switch flips both stored bases' right vectors; roll applies to
-// lens B only (lens A is the gauge — its in-plane orientation defines the body axes, nothing to rotate there)
-export function editBases(lenses, rollDeg, mirrored) {
-  const [a, b] = lenses
-  return [mirrored ? { ...a, right: a.right.map((x) => -x) } : a, mountBasis(b, rollDeg, mirrored)]
-}
-
-// mirror of virtcam.view_basis: axes of the virtual camera in body coords (F,R,D), right = cross(axis, up)
-function viewBasis(yawDeg, pitchDeg) {
+// mirror of virtcam.view_basis (canonical coords x̂=nose-right, ŷ=down, ẑ=nose-axis): yaw rotates about
+// body-down first, then pitch about body-right; right = cross(axis, up) — at yaw=pitch=0 that is body-right
+export function viewBasis(yawDeg, pitchDeg) {
   const y = (yawDeg * Math.PI) / 180, p = (pitchDeg * Math.PI) / 180
   const cy = Math.cos(y), sy = Math.sin(y), cp = Math.cos(p), sp = Math.sin(p)
-  const axis = [cp * cy, cp * sy, -sp]
-  const up = [-sp * cy, -sp * sy, -cp]
+  const axis = [cp * sy, -sp, cp * cy]
+  const up = [-sp * sy, -cp, -sp * cy]
   const right = [axis[1] * up[2] - axis[2] * up[1], axis[2] * up[0] - axis[0] * up[2], axis[0] * up[1] - axis[1] * up[0]]
   return { axis, right, down: [-up[0], -up[1], -up[2]] }
 }
 
 const PIP_VS = `attribute vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }`
 const PIP_FS = `precision highp float;
-uniform sampler2D uTA, uTB; uniform vec2 uRes, uSrc; uniform vec4 uImg, uSh;
-uniform float uRad, uBw, uTx, uTy; uniform vec3 uAxis, uRight, uDown; uniform vec2 uFdec; uniform float uBias;
-uniform vec3 uAx0, uRt0, uDn0, uAx1, uRt1, uDn1;   // the two lens bases (factory mount, footage-corrected) in body coords
+uniform sampler2D uTA, uTB, uTS; uniform vec2 uRes, uSrc; uniform vec4 uImg, uSh;
+uniform float uRad, uBw, uTx, uTy; uniform vec3 uAxis, uRight, uDown; uniform vec2 uOff; uniform vec3 uGain;
+uniform float uFeat, uColour, uFocal, uRim, uBin;  // feather°, colour strength, focal+rim (px @ 2000), half-bin shift
+uniform vec3 uAx0, uRt0, uDn0, uAx1, uRt1, uDn1;   // the two lens bases (knob-edited) in canonical body coords
 const float K2 = -0.06;                       // mirrors virtcam.K2 (bisection below solves rd = r(1+K2r^2))
 float cover(vec2 p, vec4 box, float r){       // rounded-rect coverage, ~1px AA edge (PIL: SS raster + Lanczos)
   vec2 q = abs(p - 0.5*(box.xy+box.zw)) - (0.5*(box.zw-box.xy) - r);
   return smoothstep(1.0, -1.0, length(max(q,0.0)) + min(max(q.x,q.y),0.0) - r);
 }
 vec3 tap(sampler2D t, vec2 px){ return texture2D(t, (px+0.5)/uSrc).rgb; }  // texel centers == sample points
-vec3 bl(sampler2D t, vec2 p){               // manual bilinear — exact mirror of virtcam.warp_frame's gather
-  float fx = fract(p.x), fy = fract(p.y);
-  vec2 q = floor(p);
-  float X0 = clamp(q.x, 0.0, uSrc.x-1.0), Y0 = clamp(q.y, 0.0, uSrc.y-1.0);
-  float X1 = min(X0+1.0, uSrc.x-1.0), Y1 = min(Y0+1.0, uSrc.y-1.0);
-  return tap(t, vec2(X0,Y0))*(1.0-fx)*(1.0-fy) + tap(t, vec2(X1,Y0))*fx*(1.0-fy)
-       + tap(t, vec2(X0,Y1))*(1.0-fx)*fy      + tap(t, vec2(X1,Y1))*fx*fy;
+float refl101(float i, float n){              // BORDER_REFLECT_101 index fold — virtcam._refl
+  return i < 0.0 ? -i : (i >= n ? 2.0*(n-1.0) - i : i);
+}
+float mnw(float t){                           // Mitchell–Netravali B=C=1/3, the kernel cv2 INTER_CUBIC ships
+  float a = abs(t);
+  float inner = (7.0*a*a*a - 12.0*a*a + 16.0/3.0)/6.0;
+  float outer = ((-7.0/3.0)*a*a*a + 12.0*a*a - 20.0*a + 32.0/3.0)/6.0;
+  return a < 1.0 ? inner : outer;
+}
+vec3 cub(sampler2D t, vec2 p){                // 4×4-tap cubic gather — exact mirror of virtcam.gather_cubic
+  vec2 q = floor(p); float fx = p.x - q.x, fy = p.y - q.y;
+  vec3 acc = vec3(0.0);
+  for (int dx = -1; dx <= 2; dx++) {
+    for (int dy = -1; dy <= 2; dy++) {
+      vec2 idx = vec2(refl101(q.x + float(dx), uSrc.x), refl101(q.y + float(dy), uSrc.y));
+      acc += tap(t, idx) * (mnw(float(dx) - fx) * mnw(float(dy) - fy));
+    }
+  }
+  return acc;
 }
 void main(){
   vec2 f = vec2(gl_FragCoord.x, uRes.y - gl_FragCoord.y);   // top-down device coords (PIL canvas convention)
@@ -575,21 +594,33 @@ void main(){
     float rdd = max(length(vec2(qx,qy)), 0.0);
     float lo = 0.0, hi = sqrt(-1.0/(3.0*K2));               // bisection on the monotone branch — virtcam.undistort
     for (int i = 0; i < 48; i++) { float m = 0.5*(lo+hi); if (m*(1.0+K2*m*m) < rdd) lo = m; else hi = m; }
-    float th = atan(0.5*(lo+hi));                           // pinhole: theta = atan(r)
-    float phi = atan(qy, qx);
-    vec3 d = uAxis*cos(th) + (uRight*cos(phi) + uDown*sin(phi))*sin(th);   // unit ray in BODY coords
-    float cA = dot(d, uAx0);                               // ray vs lens A axis (the selection weight below picks one)
-    vec2 cc = (uSrc-1.0)*0.5;                              // both decoded disks share this pixel center
-    vec2 wa = vec2(dot(d,uRt0), dot(d,uDn0)), wb = vec2(dot(d,uRt1), dot(d,uDn1));  // image-plane components
-    float tfa = acos(clamp(cA,-1.0,1.0)), ra = max(length(wa), 1e-9);       // equidistant: rs = f_dec*theta
-    float tfb = acos(clamp(dot(d,uAx1),-1.0,1.0)), rb = max(length(wb), 1e-9);
-    vec2 pxA = cc + wa*(uFdec.x*tfa/ra), pxB = cc + wb*(uFdec.y*tfb/rb);
-    // SELECTION weight for lens A — identical rule to virtcam.select_weight: each direction renders from the
-    // ONE lens that sees it most head-on (argmin of off-axis angle), hard cut at theta_A == theta_B + bias
-    // (uBias in radians; the pilot's seam-shift knob). Never a blend: the lenses sit centimetres apart, so
-    // near content cannot align across both views under ANY rotation (parallax) — a feather there ghosts.
-    float wA = tfa <= tfb + uBias ? 1.0 : 0.0;
-    vec3 rgb = bl(uTA, pxA)*wA + bl(uTB, pxB)*(1.0-wA);     // hard cut — virtcam.warp_frame selects the same way
+    float thv = atan(0.5*(lo+hi));                          // pinhole: theta = atan(r)
+    float phiv = atan(qy, qx);
+    vec3 d = uAxis*cos(thv) + (uRight*cos(phiv) + uDown*sin(phiv))*sin(thv);  // unit ray in canonical body coords
+    float feff = (uFocal/2000.0)*uSrc.x;                    // px per radian on THIS texture (reference: F*n)
+    float reach = uRim/uFocal;                              // usable off-axis angle, rad: r<RIM*n ⇔ theta<RIM/F
+    vec2 wa = vec2(dot(d,uRt0), dot(d,uDn0));               // image-plane components per lens...
+    vec2 wb = vec2(dot(d,uRt1), dot(d,uDn1));               // ...and off-axis angles (rad) from each axis
+    float tn = acos(clamp(dot(d,uAx0),-1.0,1.0));
+    float ti = acos(clamp(dot(d,uAx1),-1.0,1.0));
+    vec2 pN = 0.5*uSrc + wa*(feff*tn/max(length(wa), 1e-9));        // nose disk px (no center knob there)
+    vec2 pI = 0.5*uSrc + wb*(feff*ti/max(length(wb), 1e-9)) + uOff; // inside disk px (+ its center offset)
+    // MIX WEIGHT from the FROZEN seam curve: table texel at this ray's azimuth phi=atan2(d.y,d.x) carries the
+    // cut angle (packed alpha) and colour step (packed rgb). LINEAR+REPEAT + half-bin shift == _sample_bins.
+    float azim = degrees(atan(d.y, d.x));
+    vec4 tb = texture2D(uTS, vec2((azim+180.0)/360.0 + uBin, 0.5));
+    float cut = tb.a*24.0 + 78.0;                           // hand-off line at this azimuth (deg) — no live shift
+    float dd = cut - degrees(tn);                           // signed angular distance to the cut line (deg)
+    float wA = clamp(dd/uFeat + 0.5, 0.0, 1.0);             // NARROW linear ramp — identical to source_lut
+    if (ti >= reach) wA = 1.0;                              // past the inside lens's reach: nose copy ALONE
+    if (tn >= reach) wA = 0.0;                              // past the nose lens's reach: inside alone (order!)
+    float fall = pow(clamp(1.0-abs(dd)/35.0,0.0,1.0),1.5)*clamp(2.0*sqrt(max(1e-12, 1.0-d.y*d.y)),0.0,1.0);
+    vec3 corr = 0.5*uColour*(tb.rgb*128.0-64.0)*fall;       // seam-local colour step × strength × falloff
+    // gain-matched copies mixed by w and truncated like the reference's astype(uint8) — identical to warp_frame.
+    // Near content ghosts across that ramp: parallax, disclosed physics (two viewpoints centimetres apart).
+    vec3 bn = clamp(cub(uTA,pN)*uGain, 0.0, 255.0);         // nose copy × gain (lens_rel[0] == hstack LEFT)
+    vec3 ai = clamp(cub(uTB,pI)/uGain, 0.0, 255.0);         // inside copy ÷ gain
+    vec3 rgb = floor(clamp(bn+corr,0.0,255.0)*wA + clamp(ai-corr,0.0,255.0)*(1.0-wA)) / 255.0;
     float aIn = cover(f, vec4(uImg.xy+vec2(uBw), uImg.zw-vec2(uBw)), max(uRad-uBw, 0.5));
     float ring = clamp(aImg - aIn, 0.0, 1.0);               // thin light border (the "picture frame")
     outc = mix(outc, vec4(mix(rgb, vec3(0.973,0.98,0.988), ring*0.92), 1.0), aImg);
@@ -597,15 +628,15 @@ void main(){
   gl_FragColor = outc;
 }`
 
-function VirtPip({ vref, name, vc, pip, seam, onSteer }) {
+function VirtPip({ vref, name, vc, pip, mount, onSteer }) {
   const canvasRef = useRef(null)
   const aRef = useRef(null), bRef = useRef(null) // hidden per-lens players (the browser cannot demux .insv)
-  const glRef = useRef(null)                     // {gl, u:{...locations}, texA, texB}
+  const glRef = useRef(null)                     // {gl, u:{...locations}, texA, texB, texS}
   const keyRef = useRef('\u0000')                // lens-file pair currently loaded ('\0' = none)
   const dragRef = useRef(null)
   const dirtyRef = useRef(true)                  // redraw needed even while paused (seek / steer / resize)
 
-  useEffect(() => { // WebGL init once: fullscreen triangle + NEAREST textures (the bilinear is manual)
+  useEffect(() => { // WebGL init once: fullscreen triangle + NEAREST lens textures (the bilinear is manual)
     const gl = canvasRef.current.getContext('webgl', { alpha: true, premultipliedAlpha: false })
     if (!gl) return
     const sh = (type, src) => { const s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s); return s }
@@ -630,13 +661,40 @@ function VirtPip({ vref, name, vc, pip, seam, onSteer }) {
       gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0, 255]))
       return t
     }
+    // seam table: ONE texel per azimuth bin; LINEAR + REPEAT reproduces virtcam._sample_bins periodic interp
+    const texS = () => {
+      const t = gl.createTexture()
+      gl.bindTexture(gl.TEXTURE_2D, t)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.REPEAT)
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE)
+      return t
+    }
     const u = (n) => gl.getUniformLocation(prog, n)
-    glRef.current = { gl, u: { Res: u('uRes'), Src: u('uSrc'), Img: u('uImg'), Sh: u('uSh'), Rad: u('uRad'), Bw: u('uBw'), Tx: u('uTx'), Ty: u('uTy'), Axis: u('uAxis'), Right: u('uRight'), Down: u('uDown'), Fdec: u('uFdec'), Bias: u('uBias'), Ax0: u('uAx0'), Rt0: u('uRt0'), Dn0: u('uDn0'), Ax1: u('uAx1'), Rt1: u('uRt1'), Dn1: u('uDn1'), TA: u('uTA'), TB: u('uTB') }, texA: tex(), texB: tex() }
+    glRef.current = { gl, u: { Res: u('uRes'), Src: u('uSrc'), Img: u('uImg'), Sh: u('uSh'), Rad: u('uRad'), Bw: u('uBw'), Tx: u('uTx'), Ty: u('uTy'), Axis: u('uAxis'), Right: u('uRight'), Down: u('uDown'), Gain: u('uGain'), Off: u('uOff'), Feat: u('uFeat'), Colour: u('uColour'), Focal: u('uFocal'), Rim: u('uRim'), Bin: u('uBin'), Ax0: u('uAx0'), Rt0: u('uRt0'), Dn0: u('uDn0'), Ax1: u('uAx1'), Rt1: u('uRt1'), Dn1: u('uDn1'), TA: u('uTA'), TB: u('uTB'), TS: u('uTS') }, texA: tex(), texB: tex(), texS: texS() }
     gl.clearColor(0, 0, 0, 0)
     dirtyRef.current = true
   }, [])
 
-  useEffect(() => { dirtyRef.current = true }, [pip.yaw, pip.pitch, pip.zoom, pip.aspect, pip.sync, seam, vc]) // live knobs + pilot mount edits (vc is a fresh object whenever they move)
+  useEffect(() => { // freeze the measured seam curve into the table texture (packing mirrors _sample_bins consumers)
+    const G = glRef.current
+    if (!G || !vc?.seam) return
+    const s = vc.seam, na = s.cut_deg.length
+    const px = new Uint8Array(na * 4)
+    for (let i = 0; i < na; i++) {
+      px[i * 4 + 0] = Math.round(((s.diff[i][0] + 64) / 128) * 255)   // colour step, packed (d+64)/128
+      px[i * 4 + 1] = Math.round(((s.diff[i][1] + 64) / 128) * 255)
+      px[i * 4 + 2] = Math.round(((s.diff[i][2] + 64) / 128) * 255)
+      px[i * 4 + 3] = Math.round(((s.cut_deg[i] - 78) / 24) * 255)    // cut angle (79..101°), packed into alpha
+    }
+    const { gl } = G
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, G.texS)
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, na, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, px)
+    dirtyRef.current = true
+  }, [vc])
+
+  useEffect(() => { dirtyRef.current = true }, [pip.yaw, pip.pitch, pip.zoom, pip.aspect, pip.sync, vc]) // live knobs + stitcher edits (vc is a fresh object whenever they move)
 
   function tick() {
     const v = vref.current, a = aRef.current, b = bRef.current, cv = canvasRef.current
@@ -693,12 +751,16 @@ function VirtPip({ vref, name, vc, pip, seam, onSteer }) {
     const L = vc.lenses || []
     gl.uniform3fv(u.Ax0, Float32Array.from(L[0].axis)); gl.uniform3fv(u.Rt0, Float32Array.from(L[0].right)); gl.uniform3fv(u.Dn0, Float32Array.from(L[0].down))
     gl.uniform3fv(u.Ax1, Float32Array.from(L[1].axis)); gl.uniform3fv(u.Rt1, Float32Array.from(L[1].right)); gl.uniform3fv(u.Dn1, Float32Array.from(L[1].down))
-    gl.uniform2f(u.Fdec, (vc.src_w / 2) / ((L[0].half_fov_deg * Math.PI) / 180), (vc.src_w / 2) / ((L[1].half_fov_deg * Math.PI) / 180))
-    gl.uniform1f(u.Bias, (seam * Math.PI) / 180) // cut-line bias in RADIANS — identical rule to select_weight
+    gl.uniform1f(u.Focal, mount.focal); gl.uniform1f(u.Rim, mount.rim)           // lens scale + rim trim (px @ 2000 wide)
+    gl.uniform3fv(u.Gain, Float32Array.from(vc.seam.gain))                       // per-channel gain to the geometric mean
+    gl.uniform2f(u.Off, mount.cx * (vc.src_w / 2), mount.cy * (vc.src_w / 2))    // inside-lens disk-center shift (px)
+    gl.uniform1f(u.Feat, mount.feather); gl.uniform1f(u.Colour, mount.colour)    // ramp width + colour-match strength
+    gl.uniform1f(u.Bin, 0.5 / vc.seam.cut_deg.length)                            // half-bin shift: texel centers == bin centers
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texA); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a)
     gl.uniform1i(u.TA, 0)
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texB); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, b)
     gl.uniform1i(u.TB, 1)
+    gl.activeTexture(gl.TEXTURE2); gl.bindTexture(gl.TEXTURE_2D, G.texS); gl.uniform1i(u.TS, 2) // seam table (uploaded on vc change)
     gl.clear(gl.COLOR_BUFFER_BIT)
     gl.drawArrays(gl.TRIANGLES, 0, 3)
     dirtyRef.current = false
@@ -907,8 +969,8 @@ function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, prev
         onPointerUp={() => { dragRef.current = null }}
         onPointerCancel={() => { dragRef.current = null }}
       />
-      {/* perspective PiP over the raw dual-fisheye master (live; Apply persists) */}
-      {vc && <VirtPip vref={vref} name={name} vc={vc} pip={pip} seam={mount.seam} onSteer={(y, p) => onPip({ yaw: y, pitch: p })} />}
+      {/* perspective PiP over the raw dual-fisheye master (live; Apply persists + re-estimates the seam) */}
+      {vc && <VirtPip vref={vref} name={name} vc={vc} pip={pip} mount={mount} onSteer={(y, p) => onPip({ yaw: y, pitch: p })} />}
     </div>
     {/* controls BELOW the footage — TWO rows: preset BUTTONS on one (each group labeled with what it
         drives), dials on the next; they never overlap the HUD they control */}
@@ -935,8 +997,8 @@ function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, prev
             ))}
           </div>
         </label>
-        {/* what the file does NOT carry and footage CANNOT reveal: roll about the aft axis + the storage
-            chirality flip of BOTH tracks — pilot-set, live here, persisted by Apply (see virtcam.py) */}
+        {/* what no file carries and footage cannot pin down exactly: the storage chirality flip of BOTH
+            tracks — pilot-set, live here, persisted by Apply (see virtcam.edit_bases) */}
         <label className="field"><span>Storage chirality</span>
           <div className="btnrow" role="group" aria-label="storage chirality">
             <button className={mount.mirrored ? 'on' : ''} title="Both lens tracks are stored left-right flipped — negate their right vectors (fixes content that flows backwards across the seam)" onClick={() => onMount({ mirrored: !mount.mirrored })}>Mirror tracks</button>
@@ -959,20 +1021,96 @@ function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, prev
           <button onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync + 0.25).toFixed(2))) })}>+</button>
         </div>
       </label>
-      <label className="field"><span>Seam roll (°)</span>
+      {/* THE lens scale (px per radian normalized to a 2000-px-wide image) — tune this FIRST: distant things
+          (horizon, buildings) not MEETING across the seam is exactly what this knob fixes */}
+      <label className="field"><span>Focal (px)</span>
         <div className="stepper">
-          <button onClick={() => onMount({ roll: +(mount.roll - 5).toFixed(1) })}>−</button>
-          <input type="number" step="any" value={mount.roll} onChange={(e) => onMount({ roll: Number(e.target.value) })} />
-          <button onClick={() => onMount({ roll: +(mount.roll + 5).toFixed(1) })}>+</button>
+          <button onClick={() => onMount({ focal: Math.min(650, Math.max(540, mount.focal - 1)) })}>−</button>
+          <input type="number" min="540" max="650" step="any" value={mount.focal} onChange={(e) => onMount({ focal: Number(e.target.value) })} />
+          <button onClick={() => onMount({ focal: Math.min(650, Math.max(540, mount.focal + 1)) })}>+</button>
         </div>
       </label>
-      {/* where the cut line falls is set by factory axis tilt alone; roll/mirror CANNOT move it (both leave
-          the axes untouched) — this bias is the honest dial for it. Positive = forward lens A wins more */}
-      <label className="field"><span>Seam shift (°)</span>
+      {/* each image circle's usable radius in the same units — beyond it (the chromatic blue rim) no lens speaks */}
+      <label className="field"><span>Rim (px)</span>
         <div className="stepper">
-          <button onClick={() => onMount({ seam: Math.max(-45, +(mount.seam - 1).toFixed(1)) })}>−</button>
-          <input type="number" step="any" value={mount.seam} onChange={(e) => onMount({ seam: Number(e.target.value) })} />
-          <button onClick={() => onMount({ seam: Math.min(45, +(mount.seam + 1).toFixed(1)) })}>+</button>
+          <button onClick={() => onMount({ rim: Math.min(1000, Math.max(930, mount.rim - 1)) })}>−</button>
+          <input type="number" min="930" max="1000" step="any" value={mount.rim} onChange={(e) => onMount({ rim: Number(e.target.value) })} />
+          <button onClick={() => onMount({ rim: Math.min(1000, Math.max(930, mount.rim + 1)) })}>+</button>
+        </div>
+      </label>
+      {/* width of the linear blend ramp across the frozen cut line — edge softness */}
+      <label className="field"><span>Feather (°)</span>
+        <div className="stepper">
+          <button onClick={() => onMount({ feather: Math.min(6, Math.max(0.1, +(mount.feather - 0.1).toFixed(1))) })}>−</button>
+          <input type="number" min="0.1" max="6" step="any" value={mount.feather} onChange={(e) => onMount({ feather: Number(e.target.value) })} />
+          <button onClick={() => onMount({ feather: Math.min(6, Math.max(0.1, +(mount.feather + 0.1).toFixed(1))) })}>+</button>
+        </div>
+      </label>
+      <label className="field"><span>Colour match</span>
+        <div className="stepper">
+          <button onClick={() => onMount({ colour: Math.min(1.5, Math.max(0, +(mount.colour - 0.05).toFixed(2))) })}>−</button>
+          <input type="number" min="0" max="1.5" step="any" value={mount.colour} onChange={(e) => onMount({ colour: Number(e.target.value) })} />
+          <button onClick={() => onMount({ colour: Math.min(1.5, Math.max(0, +(mount.colour + 0.05).toFixed(2))) })}>+</button>
+        </div>
+      </label>
+    </div>}
+    {vc && <div className="ctrls">
+      {/* CENTER of the candidate band the estimator routes the cut through (degrees off the nose axis; higher
+          favours the nose lens) — changing this re-measures the curve from footage on Apply */}
+      <label className="field"><span>Seam position (°)</span>
+        <div className="stepper">
+          <button onClick={() => onMount({ seam: Math.min(95, Math.max(85, +(mount.seam - 0.1).toFixed(1))) })}>−</button>
+          <input type="number" min="85" max="95" step="any" value={mount.seam} onChange={(e) => onMount({ seam: Number(e.target.value) })} />
+          <button onClick={() => onMount({ seam: Math.min(95, Math.max(85, +(mount.seam + 0.1).toFixed(1))) })}>+</button>
+        </div>
+      </label>
+      {/* twist of the inside lens's frame about its OWN axis — a mount degree of freedom no file carries */}
+      <label className="field"><span>Twist (°)</span>
+        <div className="stepper">
+          <button onClick={() => onMount({ roll: Math.min(5, Math.max(-5, +(mount.roll - 0.1).toFixed(1))) })}>−</button>
+          <input type="number" min="-5" max="5" step="any" value={mount.roll} onChange={(e) => onMount({ roll: Number(e.target.value) })} />
+          <button onClick={() => onMount({ roll: Math.min(5, Math.max(-5, +(mount.roll + 0.1).toFixed(1))) })}>+</button>
+        </div>
+      </label>
+      {/* inside-lens tilt fine-tune: after the focal is right, still-offset content across the seam is fixed
+          by these (tips its axis toward body-left / down) */}
+      <label className="field"><span>Inside tilt yaw (°)</span>
+        <div className="stepper">
+          <button onClick={() => onMount({ byaw: Math.min(5, Math.max(-5, +(mount.byaw - 0.1).toFixed(1))) })}>−</button>
+          <input type="number" min="-5" max="5" step="any" value={mount.byaw} onChange={(e) => onMount({ byaw: Number(e.target.value) })} />
+          <button onClick={() => onMount({ byaw: Math.min(5, Math.max(-5, +(mount.byaw + 0.1).toFixed(1))) })}>+</button>
+        </div>
+      </label>
+      <label className="field"><span>Inside tilt pitch (°)</span>
+        <div className="stepper">
+          <button onClick={() => onMount({ bpitch: Math.min(5, Math.max(-5, +(mount.bpitch - 0.1).toFixed(1))) })}>−</button>
+          <input type="number" min="-5" max="5" step="any" value={mount.bpitch} onChange={(e) => onMount({ bpitch: Number(e.target.value) })} />
+          <button onClick={() => onMount({ bpitch: Math.min(5, Math.max(-5, +(mount.bpitch + 0.1).toFixed(1))) })}>+</button>
+        </div>
+      </label>
+      {/* inside-lens disk center offset (fraction of the disk half-width; ±30px in the tuner's units) — where
+          its pixels sit on the sphere */}
+      <label className="field"><span>Center X</span>
+        <div className="stepper">
+          <button onClick={() => onMount({ cx: Math.min(0.03, Math.max(-0.03, +(mount.cx - 0.001).toFixed(4))) })}>−</button>
+          <input type="number" min="-0.03" max="0.03" step="any" value={mount.cx} onChange={(e) => onMount({ cx: Number(e.target.value) })} />
+          <button onClick={() => onMount({ cx: Math.min(0.03, Math.max(-0.03, +(mount.cx + 0.001).toFixed(4))) })}>+</button>
+        </div>
+      </label>
+      <label className="field"><span>Center Y</span>
+        <div className="stepper">
+          <button onClick={() => onMount({ cy: Math.min(0.03, Math.max(-0.03, +(mount.cy - 0.001).toFixed(4))) })}>−</button>
+          <input type="number" min="-0.03" max="0.03" step="any" value={mount.cy} onChange={(e) => onMount({ cy: Number(e.target.value) })} />
+          <button onClick={() => onMount({ cy: Math.min(0.03, Math.max(-0.03, +(mount.cy + 0.001).toFixed(4))) })}>+</button>
+        </div>
+      </label>
+      {/* half-width of the band the seam estimator may route the cut through — wider = freer to steer around
+          the strut/head/hands; changing it re-measures the curve from footage on Apply */}
+      <label className="field"><span>Seam search (°)</span>
+        <div className="stepper">
+          <button onClick={() => onMount({ search: Math.min(6, Math.max(0, +(mount.search - 0.1).toFixed(1))) })}>−</button>
+          <input type="number" min="0" max="6" step="any" value={mount.search} onChange={(e) => onMount({ search: Number(e.target.value) })} />
+          <button onClick={() => onMount({ search: Math.min(6, Math.max(0, +(mount.search + 0.1).toFixed(1))) })}>+</button>
         </div>
       </label>
     </div>}
@@ -1016,7 +1154,7 @@ function RunDetail({ name, back }) {
   const [headV, setHeadV] = useState(null)
   const [zoomV, setZoomV] = useState(null)
   const [pipV, setPipV] = useState(null) // perspective PiP knobs {yaw,pitch,zoom,aspect,sync} (live; Apply persists)
-  const [mountV, setMountV] = useState(null) // pilot lens-B mount edits {roll, mirrored} (live; Apply persists)
+  const [mountV, setMountV] = useState(null) // stitcher knobs {roll,mirrored,seam position,byaw,bpitch,cx,cy,focal,rim,feather,colour,search} (live; Apply persists + re-estimates the seam)
   const [audioV, setAudioV] = useState(null) // burned-clip mic pick "main"|"raw" (Apply persists; live player always plays the mp4's sound)
   const offCur = offV ?? cfg?.gps_offset_s ?? detail?.gps?.clock?.offset_s ?? 0
   const tailCur = tailV ?? cfg?.tail_s ?? TAIL_S
@@ -1025,21 +1163,28 @@ function RunDetail({ name, back }) {
   const pipCur = { yaw: pipV?.yaw ?? cfg?.pip_yaw_deg ?? 0, pitch: pipV?.pitch ?? cfg?.pip_pitch_deg ?? 0,
                    zoom: pipV?.zoom ?? cfg?.pip_zoom ?? 1, aspect: pipV?.aspect ?? cfg?.pip_aspect ?? 1,
                    sync: pipV?.sync ?? cfg?.pip_sync_s ?? 0 }
-  const mountCur = { roll: mountV?.roll ?? cfg?.pip_mount_roll_deg ?? 0, mirrored: mountV?.mirrored ?? !!cfg?.pip_mount_mirrored, seam: mountV?.seam ?? cfg?.pip_seam_shift_deg ?? 0 }
+  const mountCur = { roll: mountV?.roll ?? cfg?.pip_mount_roll_deg ?? 0, mirrored: mountV?.mirrored ?? !!cfg?.pip_mount_mirrored,
+                     seam: mountV?.seam ?? cfg?.pip_seam_deg ?? 90, byaw: mountV?.byaw ?? cfg?.pip_b_yaw_deg ?? 0,
+                     bpitch: mountV?.bpitch ?? cfg?.pip_b_pitch_deg ?? 0, cx: mountV?.cx ?? cfg?.pip_b_cx ?? 0,
+                     cy: mountV?.cy ?? cfg?.pip_b_cy ?? 0, focal: mountV?.focal ?? cfg?.pip_focal ?? 593,
+                     rim: mountV?.rim ?? cfg?.pip_rim ?? 968,
+                     feather: mountV?.feather ?? cfg?.pip_feather_deg ?? 1, colour: mountV?.colour ?? cfg?.pip_colour ?? 1,
+                     search: mountV?.search ?? cfg?.pip_seam_search_deg ?? 3.7 }
   const audioCur = audioV ?? cfg?.audio_source ?? "main" // which mic BURNED clips carry (live player always plays the mp4's own sound)
-  // the stored virtcam doc carries the factory mount TILT as parsed; what footage cannot reveal (the chirality
-  // flip of both tracks, lens B's roll about its own axis) is applied HERE at use time — identical math to
-  // virtcam.edit_bases at burn time, so live preview and burned clips agree by construction. Every direction
-  // then renders from ONE lens (argmin off-axis angle — select_weight), never a blend: parallax.
+  // The stored virtcam doc carries DEFAULT_BASES: nose lens frame == canonical body gauge, inside lens the
+  // exact back-to-back flip of it. What footage cannot pin down exactly (residual tilt/twist, disk-center
+  // offset, storage chirality) is applied HERE at use time — identical math to virtcam.edit_bases at burn
+  // time, so live preview and burned clips agree by construction. The seam CURVE itself was measured from
+  // footage during analysis (virtcam.estimate_seam under these same knobs) and rides in the doc untouched.
   const vcEff = useMemo(() => {
     const v = detail?.gps?.virtcam || null
     if (!v?.lenses) return v
-    return { ...v, lenses: editBases(v.lenses, mountCur.roll, mountCur.mirrored) }
-  }, [detail, mountCur.roll, mountCur.mirrored])
+    return { ...v, lenses: editBases(v.lenses, mountCur) }
+  }, [detail, mountV]) // eslint-disable-line react-hooks/exhaustive-deps
 
   async function applySettings() {
     try {
-      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur), pip_yaw_deg: Number(pipCur.yaw), pip_pitch_deg: Number(pipCur.pitch), pip_zoom: Number(pipCur.zoom), pip_aspect: Number(pipCur.aspect), pip_sync_s: Number(pipCur.sync), pip_mount_roll_deg: Number(mountCur.roll), pip_mount_mirrored: !!mountCur.mirrored, pip_seam_shift_deg: Number(mountCur.seam), audio_source: audioCur })
+      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur), pip_yaw_deg: Number(pipCur.yaw), pip_pitch_deg: Number(pipCur.pitch), pip_zoom: Number(pipCur.zoom), pip_aspect: Number(pipCur.aspect), pip_sync_s: Number(pipCur.sync), audio_source: audioCur, pip_focal: Number(mountCur.focal), pip_rim: Number(mountCur.rim), pip_mount_roll_deg: Number(mountCur.roll), pip_mount_mirrored: !!mountCur.mirrored, pip_seam_deg: Number(mountCur.seam), pip_b_yaw_deg: Number(mountCur.byaw), pip_b_pitch_deg: Number(mountCur.bpitch), pip_b_cx: Number(mountCur.cx), pip_b_cy: Number(mountCur.cy), pip_seam_search_deg: Number(mountCur.search), pip_feather_deg: Number(mountCur.feather), pip_colour: Number(mountCur.colour) })
       setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null); setMountV(null); setAudioV(null)
       setDetail(null) // re-analysis started -> clear so the poll effect tracks the new job
       setReload((r) => r + 1)
@@ -1100,7 +1245,7 @@ function RunDetail({ name, back }) {
           <h3 style={{ marginTop: 0 }}>🎬 Full footage — live HUD</h3>
           <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} vc={vcEff} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} pip={pipCur} onPip={(patch) => setPipV({ ...pipCur, ...patch })} mount={mountCur} onMount={(patch) => setMountV({ ...mountCur, ...patch })} />
           <p className="hint" style={{ margin: '6px 0 0' }}>
-            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the TWO rows BELOW the footage — preset buttons on one (each group labeled with what it drives), dials on the next: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources. The PiP stitches both fisheye tracks into ONE view: every direction renders from whichever lens sees it more head-on — a hard cut, never a blend (the lenses sit centimetres apart, so near content can NEVER align across both views; parallax). The mount TILT ships factory-calibrated inside each .insv and the pipeline applies it; what no file carries (lens B's roll about its own axis, the chirality flip of both tracks, and WHERE the cut line falls) is yours to dial against real content with Seam roll / Mirror tracks / Seam shift — note roll and mirror cannot move the cut line itself (both leave the axes untouched), only the shift bias can. Burned clips carry the mic you pick (mp4 or insv); the live player always plays the mp4's own sound. Apply persists everything and re-burns.</p>
+            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the rows BELOW the footage — preset buttons on one (each group labeled with what it drives), dials on the next: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources. The PiP stitches both fisheye tracks into ONE view: inside the true shared band (~2° where both reachs overlap) BOTH lenses render together, mixed across a cut curve MEASURED from footage — routed through whatever directions disagree least (sky, smooth content) and away from rigid near objects; outside it each lens stands alone. Near content still ghosts across that ramp — parallax, disclosed physics: two viewpoints centimetres apart cannot agree on close objects under any rotation. The mount TILT ships factory-calibrated inside each .insv and the pipeline applies it as the STARTING orientation; what files and footage alike cannot pin down exactly is yours to fine-tune against real content: Lens scale FIRST (distant things like the horizon not MEETING across the seam is exactly what it fixes), then Inside tilt yaw/pitch if content still sits offset, Twist for the inside frame's roll about its own axis, Center X/Y for its disk center, Mirror tracks if both flows run backwards. Seam shift slides the frozen curve fore/aft; Feather sets edge softness; Colour match blends the two lenses' white-balance step; Seam search widens the band the estimator may route the cut through. Any of these that changes re-measures the seam from footage on Apply — so tune live first, then Apply persists everything, re-estimates and re-burns. Burned clips carry the mic you pick (mp4 or insv); the live player always plays the mp4's own sound.</p>
           <div className="settings">
             <label className="field"><span>Clock offset (s)</span>
               <div className="stepper">

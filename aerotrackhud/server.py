@@ -393,13 +393,17 @@ async def api_settings(name: str, request: Request):
     flown track kept BEHIND / future path shown AHEAD; pip_yaw_deg/pip_pitch_deg = where the perspective
     PiP looks (degrees right/up of the nose, body-fixed — runs with raw masters only), pip_zoom magnifies
     both axes, pip_aspect widens the canvas at fixed focal, pip_sync_s fine-adjusts time between the two
-    sources, pip_mount_roll_deg/pip_mount_mirrored trim the storage frame (roll about lens B's own axis;
-    chirality flip of BOTH tracks — see virtcam.edit_bases), pip_seam_shift_deg biases WHERE the cut line falls
-    (positive = forward lens A wins more directions; roll/mirror cannot move that line, both leave the axes),
-    and audio_source picks which mic the burned clips carry ("main" = the mp4 footage's track, "raw" = the
-    paired .insv master's). The mount TILT ships factory-calibrated inside each .insv and gps.py reads it. Any
-    change clears the burned markers so re-analysis
-    re-burns every clip with the new look; Apply with unchanged values is a cheap no-op pass."""
+    sources. The stitcher knobs (defaults/ranges = the reference tuner's PARAMS): pip_focal is THE lens scale
+    ("far objects don't meet" — tune it first), pip_rim each image circle's usable radius; pip_b_yaw_deg/
+    pip_b_pitch_deg tilt the inside lens axis left-right/up-down and pip_mount_roll_deg twists its frame
+    (content still offset after the scale is right? these do it), pip_b_cx/pip_b_cy shift its disk center,
+    pip_mount_mirrored flips BOTH tracks' chirality; pip_seam_deg centers the candidate band the cut routes
+    through, pip_feather_deg is edge softness, pip_colour colour-matching strength, pip_seam_search_deg how
+    far the measured cut line may steer around objects; and audio_source picks which mic the burned clips
+    carry ("main" = the mp4 footage's track, "raw" = the paired .insv master's). The seam CURVE itself is
+    measured from footage by virtcam.estimate_seam under whatever these knobs say — so ANY change re-queues
+    the pipeline, which re-estimates it and re-burns every clip with the new look. Apply with unchanged
+    values is a cheap no-op."""
     run_dir = _run_dir(name)
     body = await request.json()
     try:
@@ -409,8 +413,14 @@ async def api_settings(name: str, request: Request):
         pip_yaw, pip_pitch = float(body.get("pip_yaw_deg", 0.0)), float(body.get("pip_pitch_deg", 0.0))
         pip_zoom, pip_aspect = float(body.get("pip_zoom", 1.0)), float(body.get("pip_aspect", 1.0))
         pip_sync = float(body.get("pip_sync_s", 0.0))
+        focal, rim = float(body.get("pip_focal", 593.0)), float(body.get("pip_rim", 968.0))
         pip_roll = float(body.get("pip_mount_roll_deg", 0.0))
-        seam_shift = float(body.get("pip_seam_shift_deg", 0.0))
+        seam_c = float(body.get("pip_seam_deg", 90.0))
+        b_yaw, b_pitch = float(body.get("pip_b_yaw_deg", 0.0)), float(body.get("pip_b_pitch_deg", 0.0))
+        b_cx, b_cy = float(body.get("pip_b_cx", 0.0)), float(body.get("pip_b_cy", 0.0))
+        search = float(body.get("pip_seam_search_deg", 3.7))
+        feather = float(body.get("pip_feather_deg", 1.0))
+        colour = float(body.get("pip_colour", 1.0))
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="offset_s, tail_s and head_s must be numbers (seconds); zoom a number")
     if not (5.0 <= tail_s <= 3600.0) or not (5.0 <= head_s <= 3600.0):
@@ -425,10 +435,24 @@ async def api_settings(name: str, request: Request):
         raise HTTPException(status_code=400, detail="pip_aspect must be a w/h ratio between 0.5 and 3")
     if abs(pip_sync) > 10.0:
         raise HTTPException(status_code=400, detail="pip_sync_s must stay within ±10 seconds")
-    if not (-180.0 <= pip_roll <= 180.0):
-        raise HTTPException(status_code=400, detail="pip_mount_roll_deg must stay within ±180°")
-    if abs(seam_shift) > 45.0:
-        raise HTTPException(status_code=400, detail="pip_seam_shift_deg must stay within ±45°")
+    if not (540.0 <= focal <= 650.0):
+        raise HTTPException(status_code=400, detail="pip_focal must stay within 540..650")
+    if not (930.0 <= rim <= 1000.0):
+        raise HTTPException(status_code=400, detail="pip_rim must stay within 930..1000")
+    if not (-5.0 <= pip_roll <= 5.0):
+        raise HTTPException(status_code=400, detail="pip_mount_roll_deg must stay within ±5°")
+    if not (85.0 <= seam_c <= 95.0):
+        raise HTTPException(status_code=400, detail="pip_seam_deg must stay within 85..95")
+    if not (-5.0 <= b_yaw <= 5.0) or not (-5.0 <= b_pitch <= 5.0):
+        raise HTTPException(status_code=400, detail="inside-lens tilt must stay within ±5°")
+    if abs(b_cx) > 0.03 or abs(b_cy) > 0.03:
+        raise HTTPException(status_code=400, detail="inside-lens center offset must stay within ±0.03 of the disk half-width")
+    if not (0.0 <= search <= 6.0):
+        raise HTTPException(status_code=400, detail="pip_seam_search_deg must be between 0 and 6")
+    if not (0.1 <= feather <= 6.0):
+        raise HTTPException(status_code=400, detail="pip_feather_deg must be between 0.1 and 6")
+    if not (0.0 <= colour <= 1.5):
+        raise HTTPException(status_code=400, detail="pip_colour must be between 0 and 1.5")
     mirrored = bool(body.get("pip_mount_mirrored", False))
     audio = str(body.get("audio_source", "main"))
     if audio not in ("main", "raw"):
@@ -440,8 +464,12 @@ async def api_settings(name: str, request: Request):
     new = {"gps_offset_s": offset_s, "tail_s": tail_s, "head_s": head_s, "zoom": zoom,
            "pip_yaw_deg": pip_yaw, "pip_pitch_deg": pip_pitch, "pip_zoom": pip_zoom,
            "pip_aspect": pip_aspect, "pip_sync_s": pip_sync, "audio_source": audio,
+           "pip_focal": focal, "pip_rim": rim,
            "pip_mount_roll_deg": pip_roll, "pip_mount_mirrored": mirrored,
-           "pip_seam_shift_deg": seam_shift}
+           "pip_seam_deg": seam_c,
+           "pip_b_yaw_deg": b_yaw, "pip_b_pitch_deg": b_pitch,
+           "pip_b_cx": b_cx, "pip_b_cy": b_cy, "pip_seam_search_deg": search,
+           "pip_feather_deg": feather, "pip_colour": colour}
     changed = any(new[k] != getattr(cfg, k) for k in new)
     for k, v in new.items():
         setattr(cfg, k, v)

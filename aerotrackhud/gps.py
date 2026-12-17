@@ -771,45 +771,39 @@ def process_run(run_dir):
                 segments.append({"raw_source": r["source"], "main_offset": r["main_offset"],
                                  "duration": r["main_duration"], "k_s": r["k_s"], "lens_rel": rels})
             src_w, src_h = int(ok[0]["width"]), int(ok[0]["height"])
-            cals = ok[0].get("calibration") or []
-            # The mount tilt IS in the file: the first calibration entry whose TWO lens groups carry yaw/pitch
-            # factory angles pins lens B's TILT against lens A (the gauge) — reach 91.1°+89.1° against axes that
-            # are ~1.7° off perfectly opposed leaves a shared band only ~1.9° wide, and every direction is then
-            # rendered by exactly ONE lens (select_weight's argmin; blending two views of one scene cannot work:
-            # the lenses sit centimetres apart, so near content never aligns — parallax). The tilt is deliberately
-            # NOT refined from footage: synthetic-scene tests proved no mount shift is distinguishable on that
-            # razor band, so any "measured" residual would be fabricated. What the file does NOT carry (lens B's
-            # roll about its own axis, the storage chirality flip of both tracks, and where the cut line should
-            # fall — a bias) is equally unmeasurable and stays honest pilot knobs (pip_mount_roll_deg /
-            # pip_mount_mirrored / pip_seam_shift_deg), applied at USE time by virtcam on both surfaces.
-            # Files/caches without a mount block fall back to the idealized guess, honestly labeled.
-            groups = next((c.get("lenses") or [] for c in cals
-                           if len(c.get("lenses") or []) == 2
-                           and all("yaw_deg" in g and "pitch_deg" in g for g in c["lenses"])), [])
-            if len(groups) == 2:
-                bases = vc_mod.factory_bases(groups[0], groups[1])
-                lenses_doc = [{"half_fov_deg": float(g["half_fov_deg"]), **b} for g, b in zip(groups, bases)]
-                mount = {"ok": True, "note": "factory-calibrated per-unit mount tilt from the trailer "
-                                             "calibration (lens A's image frame IS the body gauge); not "
-                                             "refined from footage — shared band ~1.9° too thin to discriminate. "
-                                             "Every direction renders from ONE lens (argmin of off-axis angle, "
-                                             "never a blend — parallax across the lens separation cannot align "
-                                             "near content). Lens B's roll about its own axis, the chirality "
-                                             "flip of both tracks, and WHERE the cut line falls (a bias; roll/"
-                                             "mirror leave the axes, hence the boundary, untouched) are NOT in "
-                                             "any file and unmeasurable — pilot knobs pip_mount_roll_deg / "
-                                             "pip_mount_mirrored / pip_seam_shift_deg, applied at use time"}
-            else:
-                hfs = [float(l["half_fov_deg"]) for l in (cals[0].get("lenses") or []) if "half_fov_deg" in l] \
-                    if cals else []
-                lenses_doc = [{"half_fov_deg": h, **b} for h, b in zip(hfs, vc_mod.DEFAULT_BASES)] \
-                    if len(hfs) == 2 else []
-                mount = {"ok": False, "note": "no mount block in this file's calibration — idealized "
-                                              "back-to-back guess stored instead"}
+            # The stitcher's geometry (reference/stitch_x4.py convention): the CANONICAL frame is lens A's
+            # (nose) image frame; the inside lens hangs EXACTLY back-to-back with it — rows of F=diag(-1,1,-1)
+            # at zero knobs. What footage cannot pin down exactly (residual mount tilt/twist, disk-center
+            # offset, storage chirality, focal scale, rim radius) stays honest pilot knobs
+            # (pip_b_yaw_deg / pip_b_pitch_deg / pip_mount_roll_deg / pip_b_cx/cy / pip_focal / pip_rim),
+            # applied at USE time by edit_bases. Inside it BOTH lenses see the same directions and the frozen
+            # seam curve routes the cut through wherever the two copies disagree least; near content ghosts
+            # across that ramp — parallax: centimetres of separation cannot agree on close objects under any
+            # rotation; disclosed physics, not a bug to tune away.
+            lenses_doc = [dict(b) for b in vc_mod.DEFAULT_BASES]
+            mount = {"ok": True, "note": "inside lens stored as the exact back-to-back flip of the gauge "
+                                         "(lens A's image frame IS the body gauge); residual tilt/twist/center/"
+                                         "chirality are pilot knobs dialled against real content until distant "
+                                         "things meet across the seam. Each pixel comes from ONE lens with a "
+                                         "narrow soft edge at the handoff; both rims trimmed. Near content "
+                                         "ghosts across that ramp — parallax, physics not bug"}
+            # The seam curve + colour step + gain: measured ONCE from sampled frames under the CURRENT knob
+            # values (identical edit_bases math to overlay.render_clips, so live preview and burns agree)
+            # and frozen into the doc. Re-runs whenever Apply persists new knobs (settings change re-queues).
+            edited = vc_mod.edit_bases(lenses_doc, float(cfg.get("pip_b_yaw_deg", 0.0)),
+                                       float(cfg.get("pip_b_pitch_deg", 0.0)),
+                                       float(cfg.get("pip_mount_roll_deg", 0.0)),
+                                       bool(cfg.get("pip_mount_mirrored", False)))
+            seam = vc_mod.estimate_seam(edited, src_w, src_h, segments,
+                                        float(cfg.get("pip_focal", 593.0)), float(cfg.get("pip_rim", 968.0)),
+                                        float(cfg.get("pip_b_cx", 0.0)), float(cfg.get("pip_b_cy", 0.0)),
+                                        float(cfg.get("pip_seam_deg", 90.0)),
+                                        float(cfg.get("pip_seam_search_deg", 3.7)))
             virtcam_doc = {"src_w": src_w, "src_h": src_h, "lenses": lenses_doc,
-                           "segments": segments, "mount": mount}
+                           "segments": segments, "mount": mount, "seam": seam}
             print(f"[virtcam] perspective view over {len(segments)} raw master(s) "
-                  f"(equidistant fisheye, design {vc_mod.FOV_DEG:.0f} deg FOV at zoom x1)")
+                  f"(equidistant fisheye, design {vc_mod.FOV_DEG:.0f} deg FOV at zoom x1; seam curve + "
+                  f"colour measured from {vc_mod.K_SAMPLE} sampled instants per master)")
     for m in metas:  # disclose each log's per-channel offsets (None = channel omitted for that file)
         c = cal.get(m["file"], {})
         m["bank_offset_deg"] = c.get("bank")

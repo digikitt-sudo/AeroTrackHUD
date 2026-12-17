@@ -36,8 +36,9 @@ Two surfaces, ONE design (the web mirror lives in web/src/App.jsx and must agree
   * upper-right PICTURE-FRAME PiP (only when the run carries raw .insv masters): a perspective view warped
     out of the dual fisheye by virtcam, oriented by the pilot's persisted look direction (config
     pip_yaw_deg / pip_pitch_deg — body-fixed like a real mounted camera: the horizon banks with the aircraft),
-    magnified by pip_zoom and widened at fixed focal by pip_aspect; the lens MOUNT is factory-calibrated
-    per unit inside each .insv's trailer calibration (virtcam.factory_bases reads it). Strictly less than 1/3 of the frame width, drop
+    magnified by pip_zoom and widened at fixed focal by pip_aspect; the lens MOUNT is the exact back-to-back
+    flip of the gauge lens plus pilot knobs (tilt/twist/center/chirality — see virtcam.edit_bases).
+    Strictly less than 1/3 of the frame width, drop
     shadow + rounded corners; its decode window is the PAIRED raw segment shifted by the measured
     footage<->footage offset K plus the pilot's pip_sync_s fine-adjust, so PiP content and main footage are the
     same instants. The web mirror renders this in a fragment shader over two <video> textures (live).
@@ -819,16 +820,17 @@ def render_clips(run_dir: str) -> list:
     vcfg = gdoc.get("virtcam")
     lut = None
     if vcfg and vcfg.get("lenses"):
-        # Stored bases carry the per-unit factory mount tilt parsed at analysis time by gps.py; what footage
-        # cannot reveal (lens B's roll about its own axis, storage chirality, and WHERE the cut line falls —
-        # a bias only the pilot can dial against real content) is applied HERE at use time — identical math to
-        # web/src editBases() + uBias, so live preview and burned pixels agree by construction. Each direction
-        # then renders from exactly ONE lens (select_weight's biased argmin), never a blend: the lenses sit
-        # centimetres apart, so near content cannot align across both views under any rotation (parallax).
-        lenses = virtcam.edit_bases(vcfg["lenses"], cfg.pip_mount_roll_deg, cfg.pip_mount_mirrored)
+        # Stored bases carry the exact back-to-back flip (rows of F at zero knobs); what footage cannot pin
+        # down exactly (residual tilt, twist about its own axis, storage chirality, disk-center offset) is
+        # applied HERE at use time — identical math to web/src editBases(), so live preview and burned pixels
+        # agree by construction. The frozen seam curve (measured from footage under these same knobs) then
+        # routes the cut per azimuth; near content still ghosts across the ramp: parallax.
+        lenses = virtcam.edit_bases(vcfg["lenses"], cfg.pip_b_yaw_deg, cfg.pip_b_pitch_deg,
+                                    cfg.pip_mount_roll_deg, cfg.pip_mount_mirrored)
         lut = virtcam.source_lut(lenses, int(vcfg["src_w"]), int(vcfg["src_h"]),
                                  cfg.pip_yaw_deg, cfg.pip_pitch_deg, cfg.pip_zoom, cfg.pip_aspect,
-                                 round(virtcam.IMG * k * _SS), float(cfg.pip_seam_shift_deg))
+                                 round(virtcam.IMG * k * _SS), vcfg["seam"], cfg.pip_focal, cfg.pip_rim,
+                                 cfg.pip_b_cx, cfg.pip_b_cy, cfg.pip_feather_deg, cfg.pip_colour)
 
     out_dir = os.path.join(run_dir, "highlights")
     os.makedirs(out_dir, exist_ok=True)
