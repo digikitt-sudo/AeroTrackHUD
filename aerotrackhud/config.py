@@ -4,8 +4,9 @@ The whole product is: align the pilot's GPS track log to the footage clock, floa
 the full footage in the browser, and (once the alignment is confirmed) burn it into takeoff/landing/
 cruise highlights. What a run needs from the PILOT is only the camera-clock offset (None = auto-align
 it yourself; persisting one unlocks burning) plus the trail windows + zoom and — on runs with raw masters —
-the perspective PiP look direction, zoom, canvas aspect, cross-source time sync, and the two mount degrees of
-freedom footage cannot measure (lens B's roll about its own axis, its storage chirality): nothing else. Field
+the perspective PiP look direction, zoom, canvas aspect, cross-source time sync, the two mount degrees of
+freedom footage cannot measure (lens B's roll about its own axis, storage chirality), and which mic burned
+clips carry: nothing else. Field
 elevation is NOT configured anymore: the same cached OurAirports lookup that supplies runway geometry
 (field.json) carries the airport elevation, so AGL grounds itself with zero pilot input.
 """
@@ -40,13 +41,18 @@ class RunConfig:
     pip_sync_s: float = 0.0     # fine time adjust between the two video sources (seconds): overlap content
                                 # must land at the same instant on both decoded tracks — the pilot nudges this
                                 # until shared features move in step across the seam
-    pip_mount_roll_deg: float = 0.0  # lens B storage-frame ROLL about its own axis (degrees) — one of the two
-                                # mount degrees of freedom footage CANNOT reveal (the lenses share only a razor-
-                                # thin band; see virtcam's docstring). Pilot-set against real content at the
-                                # seam; rotates the stored aft right/down via virtcam.mount_basis()
-    pip_mount_mirrored: bool = False  # ...and lens B's storage CHIRALITY: is its u-axis flipped relative to the
-                                # model? Negates its right vector. The other unmeasurable DOF — a switch, not a
-                                # dial. Both knobs apply identically in the burn (overlay) and the browser shader
+    pip_mount_roll_deg: float = 0.0  # lens B storage-frame ROLL about its own axis (degrees) — a mount degree of
+                                # freedom footage CANNOT reveal (the shared band is razor-thin; see virtcam's
+                                # docstring). Pilot-set against real content at the seam; rotates the stored aft
+                                # right/down at use time via virtcam.edit_bases()
+    pip_mount_mirrored: bool = False  # ...and the storage CHIRALITY switch: negates BOTH lenses' right vector (one
+                                # firmware convention stores both tracks left-right flipped, so it flips both;
+                                # lens A is the gauge — only its chirality can differ). Applied at use time by
+                                # virtcam.edit_bases on both surfaces, exactly like roll
+    audio_source: str = "main"  # which mic the BURNED clips carry: "main" = the mp4 footage's own track (the
+                                # default); "raw" = the paired .insv master's audio, shifted onto main-local time
+                                # with the same p = m + K + sync mapping as its video. Live preview always plays
+                                # the mp4's sound — this knob is burned-clips-only
 
 
 def save_run_config(run_dir: str, cfg: RunConfig) -> str:

@@ -24,22 +24,23 @@ units — exactly the size of the seam doubling this replaced). DEFAULT_BASES[1]
 fallback when a file carries no mount block. TWO mount degrees of freedom are NOT in any file and CANNOT be
 measured from footage (the shared sky band is too thin and its content too smooth — synthetic-scene tests
 proved every candidate scores as well as the truth there): lens B's ROLL about its own axis and its storage
-CHIRALITY (whether its u-axis is flipped relative to the model). They are honest pilot knobs —
-pip_mount_roll_deg / pip_mount_mirrored — applied at USE time by mount_basis() on top of whatever basis the
-doc stores, so burn and browser run identical math and undo is just dialing back. The view direction is
+CHIRALITY (whether the tracks are stored u-flipped). They are honest pilot knobs —
+pip_mount_roll_deg / pip_mount_mirrored — applied at USE time by edit_bases() on top of whatever basis the
+doc stores (mirror flips BOTH tracks; roll rotates lens B only), so burn and browser run identical math and
+undo is just dialing back. The view direction is
 BODY-fixed like a real mounted camera: when the aircraft banks, the PiP horizon banks. That is why virtcam
 needs no attitude channels at all — the footage content already moves with attitude.
 
 Everything downstream (burn + browser) consumes ONE precomputed gather map per run (source_lut): every pixel
-of the perspective canvas -> bilinear weights into BOTH lens disks plus one blend weight, so content fades
-across the true overlap band instead of snapping at a hard hemisphere cut. The factory angles are FINAL —
-the residual they leave is deliberately NOT measured from the footage: with axes ~178° apart and half-FOVs
-of 91.1/89.1°, the sky BOTH lenses share is a razor-thin band, its content (horizon gradients, distant
-terrain) varies far too smoothly along it to discriminate a mount shift — synthetic-scene tests proved any
-candidate shift scores as well as the truth there, so a "measured" correction would be fabricated. Studio
-does not measure one either; it trusts exactly these per-unit numbers. The browser mirrors
-this exact math in a fragment shader over two <video> textures; both surfaces composite the result as a
-picture-frame PiP (drop shadow) at top-right.
+of the perspective canvas -> bilinear weights into BOTH lens disks plus one selection weight. The overlap is
+CUT, not blended: each direction is rendered by exactly ONE lens — whichever sees it more head-on (smaller
+off-axis angle). Blending was tried and abandoned honestly: the two lenses sit centimetres apart, so near
+content (cabin, door post, propeller) cannot be aligned across both views by ANY rotation — parallax — and a
+feathered mix of two offset copies of one scene ghosts exactly at the seam. The factory numbers fully specify
+the geometry: reach 91.107° + 89.107° = 180.214° against axes ~178.3° apart leaves a shared band only ~1.9°
+wide, and the cut line is simply where theta_A = theta_B — every ray gets its most frontal source, which is
+also its least-distorted one. The browser mirrors this exact math in a fragment shader over two <video>
+textures; both surfaces composite the result as a picture-frame PiP (drop shadow) at top-right.
 
 The raw .insv itself is not playable in a browser, so each master is also stream-copied into per-lens mp4s
 (ensure_lens_streams) — same frames, same codec, no re-encode; the live preview plays those.
@@ -94,8 +95,8 @@ DEFAULT_BASES = [
 
 
 def mount_basis(b: dict, roll_deg: float, mirrored: bool) -> dict:
-    """The stored basis (factory or idealized) as the pilot's knobs make it REAL — applied at USE time by
-    overlay.render_clips and mirrored exactly by web/src mountBasis(), so live preview and burned clips can
+    """The stored basis (factory or idealized) for ONE lens as the pilot's knobs make it REAL — composed into
+    edit_bases() below and mirrored exactly by web/src mountBasis(), so live preview and burned clips can
     never diverge. Mirror negates the lens's right vector first (storage chirality), then roll rotates the
     pair about the lens axis by Rodrigues: v' = v·cos δ + (axis×v)·sin δ. With axis⊥both, that works out to
     right' = c·r0 + s·d0 and down' = −s·r0 + c·d0 — identical to the web mirror."""
@@ -106,6 +107,17 @@ def mount_basis(b: dict, roll_deg: float, mirrored: bool) -> dict:
     return {**b, "axis": list(b["axis"]),
             "right": [c * x + s * y for x, y in zip(r0, d0)],
             "down": [-s * x + c * y for x, y in zip(r0, d0)]}
+
+
+def edit_bases(lenses: list, roll_deg: float, mirrored: bool) -> list:
+    """The two stored bases as the pilot's knobs make them REAL — applied at USE time by overlay.render_clips;
+    web/src editBases() mirrors the identical math. Mirror flips BOTH tracks (one firmware convention stores both
+    left-right flipped); roll rotates only lens B's pair about its own axis, because lens A is the gauge: its
+    in-plane orientation DEFINES the body axes, so there is nothing to rotate there."""
+    a = lenses[0]
+    if mirrored:
+        a = {**a, "right": [-x for x in a["right"]]}
+    return [a, mount_basis(lenses[1], roll_deg, mirrored)]
 
 
 def factory_bases(gA: dict, gB: dict) -> list:
@@ -167,33 +179,25 @@ def undistort(rd):
     return 0.5 * (lo + hi)
 
 
-def blend_weight(theta_a: np.ndarray, hA_deg: float, theta_b: np.ndarray, hB_deg: float) -> np.ndarray:
-    """FEATHER weight w in [0,1] for lens A (browser shader computes the identical formula). Each lens sees
-    out to its own half_fov; with opposed axes the directions BOTH cover form a band ~ (hA+hB-180) deg wide
-    around the seam circle. Margins g_k = h_k - theta_k say how deep a ray sits inside each lens's reach:
-    only-A -> w=1, only-B -> w=0, and across the true overlap band (both margins positive) the smoothstep
-    ramps on ga/(ga+gb) — content fades from one lens into the other instead of snapping at a hard cut.
-    The saturation is PIECEWISE on purpose: off-band the bare ratio must NOT be clipped blindly, because
-    ga+gb = (hA+hB)-(theta_a+theta_b) and theta_a+theta_b sweeps ~[178°,182°] over the sphere — its sign
-    flips around -axis_A, where neg/neg would clip to a huge POSITIVE ratio and mis-saturate to 'all lens
-    A' for rays far outside A's reach: an entire black wedge around lens B's pole (the exact bug this
-    replaced). (A few corner directions sit inside neither reach; there the source is black disk-corner
-    anyway, so whatever weight falls out multiplies black.)"""
-    ga = hA_deg - np.degrees(theta_a)
-    gb = hB_deg - np.degrees(theta_b)
-    r = np.where(gb <= 0.0, 1.0, np.where(ga <= 0.0, 0.0, ga / (ga + gb)))
-    return r * r * (3.0 - 2.0 * r)
+def select_weight(theta_a: np.ndarray, theta_b: np.ndarray) -> np.ndarray:
+    """SELECTION weight w in {0,1} for lens A (the browser shader computes the identical rule). Each direction
+    on the sphere is rendered by exactly ONE lens — whichever sees it more head-on: w = 1 where theta_a <=
+    theta_b, else 0. The overlap band (~1.9° wide: reach 91.107+89.107=180.214° against axes ~178.3° apart) is
+    CUT at its middle instead of blended — two lenses centimetres apart cannot agree on NEAR content under any
+    rotation (parallax), so a feather there ghosts; a cut switches sources cleanly and distant content crosses
+    continuous. Directions inside neither reach sample black disk-corner either way."""
+    return np.where(theta_a <= theta_b, 1.0, 0.0)
 
 
 def source_lut(lenses: list, src_w: int, src_h: int, yaw_deg: float, pitch_deg: float,
                zoom: float, aspect: float, n_h: int) -> dict:
     """Precomputed gather map for the WHOLE run: every pixel of the perspective canvas (n_h rows x
     round(n_h*aspect) cols) -> bilinear weights (integer corners + fractions) into the hstacked decode frame
-    [lens0 | lens1] FOR BOTH DISKS plus one feather weight per pixel. Resolution-independent by construction:
+    [lens0 | lens1] FOR BOTH DISKS plus one selection weight per pixel. Resolution-independent by construction:
     qx/qy are normalized pinhole coords built from tan(FOV/2)/zoom per axis, and pixel centers sample at
-    (i+0.5)/n on both surfaces. Lens bases come from the doc as already edited by mount_basis() at the call
+    (i+0.5)/n on both surfaces. Lens bases come from the doc as already edited by edit_bases() at the call
     site (factory angles + pilot roll/mirror knobs, or DEFAULT_BASES when a file carries no mount block);
-    lens mixing is blend_weight's smoothstep across the overlap band."""
+    lens selection is select_weight's hard argmin — each direction rendered by its most frontal lens."""
     axis_v, right_v, down_v = view_basis(yaw_deg, pitch_deg)
     t_y = math.tan(math.radians(FOV_DEG / 2.0)) / zoom          # vertical half-extent in pinhole units
     t_x = t_y * aspect                                          # same focal -> wider canvas sees proportionally more
@@ -220,8 +224,7 @@ def source_lut(lenses: list, src_w: int, src_h: int, yaw_deg: float, pitch_deg: 
         scale = f_dec * theta_f / np.maximum(rho, 1e-9)     # rs/rho; rho->0 pulls the offset to 0 anyway
         thetas.append(theta_f)
         projs.append((cx + du * scale, cy + dv * scale))    # in each disk's OWN coords (browser has 2 textures)
-    w = blend_weight(thetas[0], float(lenses[0]["half_fov_deg"]),
-                     thetas[1], float(lenses[1]["half_fov_deg"]))
+    w = select_weight(thetas[0], thetas[1])   # radians vs radians — argmin is unit-free
     lut = {"w": w.astype(np.float32)[..., None]}
     for tag, (xs, ys) in zip(("a", "b"), projs):            # integer bilinear corners + fractions per lens
         x0 = np.clip(np.floor(xs).astype(np.int32), 0, src_w - 1)
@@ -235,8 +238,9 @@ def source_lut(lenses: list, src_w: int, src_h: int, yaw_deg: float, pitch_deg: 
 
 def warp_frame(rgb_h: np.ndarray, lut: dict) -> np.ndarray:
     """Bilinear gather of one hstacked dual-fisheye frame through the run's LUT — each lens gathered from its
-    own half of the decode frame, then feather-mixed by the stored weight. The exact math the browser fragment
-    shader runs (manual 4-tap bilinear there too, so texel-center conventions agree)."""
+    own half of the decode frame, then SELECTED by the stored 0/1 weight (never mixed — parallax across the
+    lens separation cannot be blended honestly). The exact math the browser fragment shader runs (manual
+    4-tap bilinear there too, so texel-center conventions agree)."""
     out = None
     for tag, off in (("a", 0), ("b", rgb_h.shape[1] // 2)):   # lens 1 lives in the RIGHT half of the hstack
         fx, fy = lut[tag + "fx"], lut[tag + "fy"]

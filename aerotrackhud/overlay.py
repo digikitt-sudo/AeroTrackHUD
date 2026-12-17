@@ -767,9 +767,17 @@ def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out
         cmd += ["-i", pip_mov]
     else:
         fc += "[out]"
+    # Burned-clip audio follows the pilot's pick (config knob): "main" = the mp4 footage's own track (input 0,
+    # the default); "raw" = the paired .insv master's mic, read over its OWN local window (p = m + K + sync —
+    # the same mapping the PiP video uses) as input 4. Live preview always plays the mp4's sound; this knob is
+    # burned-clips-only, and a master without an audio track honestly yields silence ("a?" maps nothing).
+    amap = "0:a?"
+    if vc and vc.get("audio") == "raw":
+        cmd += ["-ss", f"{p_lo:.3f}", "-to", f"{p_hi:.3f}", "-vn", "-i", vc["raw_source"]]
+        amap = "4:a?"
     cmd += [
         "-filter_complex", fc,
-        "-map", "[out]", "-map", "0:a?",
+        "-map", "[out]", "-map", amap,
         "-c:v", "libx264", "-preset", "veryfast", "-crf", "21", "-pix_fmt", "yuv420p",
         "-c:a", "aac", out_path,
     ]
@@ -811,12 +819,13 @@ def render_clips(run_dir: str) -> list:
     vcfg = gdoc.get("virtcam")
     lut = None
     if vcfg and vcfg.get("lenses"):
-        # Stored bases carry the per-unit factory mount angles parsed at analysis time by gps.py; the two DOFs
-        # footage cannot reveal (lens B's roll about its own axis, its storage chirality) are pilot knobs applied
-        # HERE at use time — identical math to web/src mountBasis(), so live preview and burned pixels agree by
-        # construction. The feather mix across the overlap band happens identically on both surfaces.
-        lenses = [vcfg["lenses"][0],
-                  virtcam.mount_basis(vcfg["lenses"][1], cfg.pip_mount_roll_deg, cfg.pip_mount_mirrored)]
+        # Stored bases carry the per-unit factory mount tilt parsed at analysis time by gps.py; what footage
+        # cannot reveal (the shared-band CUT position rides on lens B's true orientation: roll about its own
+        # axis, and storage chirality — both pilot knobs) is applied HERE at use time — identical math to
+        # web/src editBases(), so live preview and burned pixels agree by construction. Each direction then
+        # renders from exactly ONE lens (select_weight's argmin), never a blend: the lenses sit centimetres
+        # apart, so near content cannot align across both views under any rotation (parallax).
+        lenses = virtcam.edit_bases(vcfg["lenses"], cfg.pip_mount_roll_deg, cfg.pip_mount_mirrored)
         lut = virtcam.source_lut(lenses, int(vcfg["src_w"]), int(vcfg["src_h"]),
                                  cfg.pip_yaw_deg, cfg.pip_pitch_deg, cfg.pip_zoom, cfg.pip_aspect,
                                  round(virtcam.IMG * k * _SS))
@@ -847,6 +856,7 @@ def render_clips(run_dir: str) -> list:
                     if seg:
                         vc = {"lut": lut, "raw_source": seg["raw_source"], "k_s": seg["k_s"],
                               "sync": float(cfg.pip_sync_s), "aspect": float(cfg.pip_aspect),
+                              "audio": cfg.audio_source,
                               "src_w": int(vcfg["src_w"]), "src_h": int(vcfg["src_h"])}
                 part = os.path.join(tmp, f"part{len(parts)}.mp4")
                 _burn_window(src, w, cfg.tail_s, cfg.head_s, cfg.zoom, gs, ge, part, k, vc)

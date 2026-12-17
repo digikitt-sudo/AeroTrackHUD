@@ -393,9 +393,11 @@ async def api_settings(name: str, request: Request):
     flown track kept BEHIND / future path shown AHEAD; pip_yaw_deg/pip_pitch_deg = where the perspective
     PiP looks (degrees right/up of the nose, body-fixed — runs with raw masters only), pip_zoom magnifies
     both axes, pip_aspect widens the canvas at fixed focal, pip_sync_s fine-adjusts time between the two
-    sources, and pip_mount_roll_deg/pip_mount_mirrored trim lens B's storage frame (the two mount degrees
-    of freedom footage cannot measure — see virtcam.mount_basis; the TILT ships factory-calibrated inside each
-    .insv and gps.py reads it). Any change clears the burned markers so re-analysis
+    sources, pip_mount_roll_deg/pip_mount_mirrored trim the storage frame (the mount degrees of freedom footage
+    cannot measure — roll about lens B's own axis, chirality flip of BOTH tracks; see virtcam.edit_bases; the
+    TILT ships factory-calibrated inside each .insv and gps.py reads it), and audio_source picks which mic the
+    burned clips carry ("main" = the mp4 footage's track, "raw" = the paired .insv master's). Any change clears
+    the burned markers so re-analysis
     re-burns every clip with the new look; Apply with unchanged values is a cheap no-op pass."""
     run_dir = _run_dir(name)
     body = await request.json()
@@ -424,6 +426,9 @@ async def api_settings(name: str, request: Request):
     if not (-180.0 <= pip_roll <= 180.0):
         raise HTTPException(status_code=400, detail="pip_mount_roll_deg must stay within ±180°")
     mirrored = bool(body.get("pip_mount_mirrored", False))
+    audio = str(body.get("audio_source", "main"))
+    if audio not in ("main", "raw"):
+        raise HTTPException(status_code=400, detail="audio_source must be 'main' or 'raw'")
     cfg_path = os.path.join(run_dir, "config.json")
     if not os.path.exists(cfg_path):
         raise HTTPException(status_code=409, detail=f"Run '{name}' has no config to update")
@@ -431,7 +436,7 @@ async def api_settings(name: str, request: Request):
     new = {"gps_offset_s": offset_s, "tail_s": tail_s, "head_s": head_s, "zoom": zoom,
            "pip_yaw_deg": pip_yaw, "pip_pitch_deg": pip_pitch, "pip_zoom": pip_zoom,
            "pip_aspect": pip_aspect, "pip_sync_s": pip_sync,
-           "pip_mount_roll_deg": pip_roll, "pip_mount_mirrored": mirrored}
+           "pip_mount_roll_deg": pip_roll, "pip_mount_mirrored": mirrored, "audio_source": audio}
     changed = any(new[k] != getattr(cfg, k) for k in new)
     for k, v in new.items():
         setattr(cfg, k, v)

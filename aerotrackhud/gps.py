@@ -773,14 +773,16 @@ def process_run(run_dir):
             src_w, src_h = int(ok[0]["width"]), int(ok[0]["height"])
             cals = ok[0].get("calibration") or []
             # The mount tilt IS in the file: the first calibration entry whose TWO lens groups carry yaw/pitch
-            # factory angles pins lens B's TILT against lens A (the gauge). This is per-unit factory data — real
-            # units sit ~1.7° off ideal back-to-back, which is exactly the seam doubling this replaces. It is
-            # deliberately NOT refined from footage: the sky both lenses share is a razor-thin band of smooth
-            # content — synthetic-scene tests proved no mount shift is distinguishable there, so any "measured"
-            # residual would be fabricated. What the file does NOT carry (lens B's roll about its own axis, its
-            # storage chirality) is equally unmeasurable and stays honest pilot knobs (pip_mount_roll_deg /
-            # pip_mount_mirrored), applied at USE time by virtcam.mount_basis on both surfaces. Files/caches
-            # without a mount block fall back to the idealized guess, honestly labeled.
+            # factory angles pins lens B's TILT against lens A (the gauge) — reach 91.1°+89.1° against axes that
+            # are ~1.7° off perfectly opposed leaves a shared band only ~1.9° wide, and every direction is then
+            # rendered by exactly ONE lens (select_weight's argmin; blending two views of one scene cannot work:
+            # the lenses sit centimetres apart, so near content never aligns — parallax). The tilt is deliberately
+            # NOT refined from footage: synthetic-scene tests proved no mount shift is distinguishable on that
+            # razor band, so any "measured" residual would be fabricated. What the file does NOT carry (lens B's
+            # roll about its own axis, the storage chirality flip of both tracks) is equally unmeasurable and
+            # stays honest pilot knobs (pip_mount_roll_deg / pip_mount_mirrored), applied at USE time by
+            # virtcam.edit_bases on both surfaces. Files/caches without a mount block fall back to the idealized
+            # guess, honestly labeled.
             groups = next((c.get("lenses") or [] for c in cals
                            if len(c.get("lenses") or []) == 2
                            and all("yaw_deg" in g and "pitch_deg" in g for g in c["lenses"])), [])
@@ -789,10 +791,12 @@ def process_run(run_dir):
                 lenses_doc = [{"half_fov_deg": float(g["half_fov_deg"]), **b} for g, b in zip(groups, bases)]
                 mount = {"ok": True, "note": "factory-calibrated per-unit mount tilt from the trailer "
                                              "calibration (lens A's image frame IS the body gauge); not "
-                                             "refined from footage — shared sky too thin to discriminate. "
-                                             "Lens B's roll about its own axis and storage chirality are NOT "
-                                             "in any file and unmeasurable — pilot knobs pip_mount_roll_deg / "
-                                             "pip_mount_mirrored, applied at use time"}
+                                             "refined from footage — shared band ~1.9° too thin to discriminate. "
+                                             "Every direction renders from ONE lens (argmin of off-axis angle, "
+                                             "never a blend — parallax across the lens separation cannot align "
+                                             "near content). Lens B's roll about its own axis and the chirality "
+                                             "flip of both tracks are NOT in any file and unmeasurable — pilot "
+                                             "knobs pip_mount_roll_deg / pip_mount_mirrored, applied at use time"}
             else:
                 hfs = [float(l["half_fov_deg"]) for l in (cals[0].get("lenses") or []) if "half_fov_deg" in l] \
                     if cals else []

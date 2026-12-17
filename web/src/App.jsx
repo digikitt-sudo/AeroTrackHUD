@@ -494,11 +494,12 @@ const signed = (v, d) => { const s = Number(v).toFixed(d); return Number(s) >= 0
 // right edge ALWAYS lands on the frame margin (design x=1878); canvas adds PAD padding + DX/DY drop-shadow
 // offset and RAD rounded corners; positioned directly below the card band. The fragment shader reproduces
 // virtcam exactly: pinhole ray -> barrel inverse by 48-iteration bisection -> equidistant fisheye projection
-// per lens, lens selected per pixel by hemisphere of that lens's axis, MANUAL bilinear at integer source
-// positions (NEAREST textures + texel-center convention) so both surfaces sample identical pixels.
-// Lens bases come straight from the doc — factory-calibrated per unit inside each .insv (virtcam.factory_bases).
-// The two mount DOFs footage cannot reveal (lens B's roll about its own axis, its storage chirality) are pilot
-// knobs: mountBasis() below applies them to lens B at use time with math IDENTICAL to virtcam.mount_basis.
+// per lens, each direction rendered by ONE lens (argmin of off-axis angle — select_weight mirror), MANUAL
+// bilinear at integer source positions (NEAREST textures + texel-center convention) so both surfaces sample
+// identical pixels. Lens bases come straight from the doc — factory-calibrated per unit inside each .insv
+// (virtcam.factory_bases). What footage cannot reveal (the chirality flip of BOTH tracks, lens B's roll about
+// its own axis) are pilot knobs: editBases()/mountBasis() below apply them at use time with math IDENTICAL
+// to virtcam.edit_bases.
 
 export const PIP_IMG = 384, PIP_PAD = 6, PIP_DX = 8, PIP_DY = 10, PIP_RAD = 8 // mirrors virtcam.py
 const PIP_FOV = 60.0                            // design FOV at zoom x1 (virtcam.FOV_DEG)
@@ -514,7 +515,8 @@ export const PIP_VIEWS = { fwd: [0, 0], left: [-90, 0], right: [90, 0], aft: [18
 // pilot mount edits applied to lens B's stored (factory) frame: mirror negates its right vector (storage
 // chirality), THEN roll rotates the pair about the lens axis. Apply persists these knob VALUES as config
 // (pip_mount_roll_deg / pip_mount_mirrored); virtcam.mount_basis applies the identical transform at burn
-// time, so live preview and burned clips can never diverge.
+// time, so live preview and burned clips can never diverge. editBases below is the full edit: chirality
+// flips BOTH tracks (one firmware convention), roll edits only lens B — lens A's frame IS the body gauge.
 export function mountBasis(b, rollDeg, mirrored) {
   const r0 = mirrored ? b.right.map((x) => -x) : b.right.slice()
   const d0 = b.down.slice()
@@ -524,6 +526,13 @@ export function mountBasis(b, rollDeg, mirrored) {
   return { ...b, axis: b.axis.slice(),
            right: r0.map((x, i) => c * x + s * d0[i]),
            down: r0.map((x, i) => -s * x + c * d0[i]) }
+}
+
+// mirror of virtcam.edit_bases: the chirality switch flips both stored bases' right vectors; roll applies to
+// lens B only (lens A is the gauge — its in-plane orientation defines the body axes, nothing to rotate there)
+export function editBases(lenses, rollDeg, mirrored) {
+  const [a, b] = lenses
+  return [mirrored ? { ...a, right: a.right.map((x) => -x) } : a, mountBasis(b, rollDeg, mirrored)]
 }
 
 // mirror of virtcam.view_basis: axes of the virtual camera in body coords (F,R,D), right = cross(axis, up)
@@ -539,7 +548,7 @@ function viewBasis(yawDeg, pitchDeg) {
 const PIP_VS = `attribute vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }`
 const PIP_FS = `precision highp float;
 uniform sampler2D uTA, uTB; uniform vec2 uRes, uSrc; uniform vec4 uImg, uSh;
-uniform float uRad, uBw, uTx, uTy; uniform vec3 uAxis, uRight, uDown; uniform vec2 uFdec, uHf;
+uniform float uRad, uBw, uTx, uTy; uniform vec3 uAxis, uRight, uDown; uniform vec2 uFdec;
 uniform vec3 uAx0, uRt0, uDn0, uAx1, uRt1, uDn1;   // the two lens bases (factory mount, footage-corrected) in body coords
 const float K2 = -0.06;                       // mirrors virtcam.K2 (bisection below solves rd = r(1+K2r^2))
 float cover(vec2 p, vec4 box, float r){       // rounded-rect coverage, ~1px AA edge (PIL: SS raster + Lanczos)
@@ -569,19 +578,18 @@ void main(){
     float th = atan(0.5*(lo+hi));                           // pinhole: theta = atan(r)
     float phi = atan(qy, qx);
     vec3 d = uAxis*cos(th) + (uRight*cos(phi) + uDown*sin(phi))*sin(th);   // unit ray in BODY coords
-    float cA = dot(d, uAx0);                               // ray vs lens A axis (the feather weight decides the mix)
+    float cA = dot(d, uAx0);                               // ray vs lens A axis (the selection weight below picks one)
     vec2 cc = (uSrc-1.0)*0.5;                              // both decoded disks share this pixel center
     vec2 wa = vec2(dot(d,uRt0), dot(d,uDn0)), wb = vec2(dot(d,uRt1), dot(d,uDn1));  // image-plane components
     float tfa = acos(clamp(cA,-1.0,1.0)), ra = max(length(wa), 1e-9);       // equidistant: rs = f_dec*theta
     float tfb = acos(clamp(dot(d,uAx1),-1.0,1.0)), rb = max(length(wb), 1e-9);
     vec2 pxA = cc + wa*(uFdec.x*tfa/ra), pxB = cc + wb*(uFdec.y*tfb/rb);
-    // feather weight for lens A — identical formula to virtcam.blend_weight: margins g_k = half_fov_k - theta_k.
-    // PIECEWISE on purpose (same bug, same fix as Python): off-band the bare ratio must not be clipped blindly —
-    // ga+gb flips sign around -axis_A and neg/neg would mis-saturate to 'all lens A' -> black wedge over half
-    // the sphere. Only-A rays -> 1, only-B -> 0; inside the band (both margins positive) smoothstep ramps on ga/(ga+gb).
-    float ga = uHf.x - degrees(tfa), gb = uHf.y - degrees(tfb);
-    float rr = gb <= 0.0 ? 1.0 : (ga <= 0.0 ? 0.0 : ga / (ga + gb)), wA = rr*rr*(3.0-2.0*rr);
-    vec3 rgb = bl(uTA, pxA)*wA + bl(uTB, pxB)*(1.0-wA);     // fade across the band — virtcam.warp_frame mixes too
+    // SELECTION weight for lens A — identical rule to virtcam.select_weight: each direction renders from the
+    // ONE lens that sees it most head-on (argmin of off-axis angle), hard cut at theta_A == theta_B. Never a
+    // blend: the lenses sit centimetres apart, so near content cannot align across both views under ANY
+    // rotation (parallax) — a feather there ghosts exactly at the seam.
+    float wA = tfa <= tfb ? 1.0 : 0.0;
+    vec3 rgb = bl(uTA, pxA)*wA + bl(uTB, pxB)*(1.0-wA);     // hard cut — virtcam.warp_frame selects the same way
     float aIn = cover(f, vec4(uImg.xy+vec2(uBw), uImg.zw-vec2(uBw)), max(uRad-uBw, 0.5));
     float ring = clamp(aImg - aIn, 0.0, 1.0);               // thin light border (the "picture frame")
     outc = mix(outc, vec4(mix(rgb, vec3(0.973,0.98,0.988), ring*0.92), 1.0), aImg);
@@ -623,7 +631,7 @@ function VirtPip({ vref, name, vc, pip, onSteer }) {
       return t
     }
     const u = (n) => gl.getUniformLocation(prog, n)
-    glRef.current = { gl, u: { Res: u('uRes'), Src: u('uSrc'), Img: u('uImg'), Sh: u('uSh'), Rad: u('uRad'), Bw: u('uBw'), Tx: u('uTx'), Ty: u('uTy'), Axis: u('uAxis'), Right: u('uRight'), Down: u('uDown'), Fdec: u('uFdec'), Hf: u('uHf'), Ax0: u('uAx0'), Rt0: u('uRt0'), Dn0: u('uDn0'), Ax1: u('uAx1'), Rt1: u('uRt1'), Dn1: u('uDn1'), TA: u('uTA'), TB: u('uTB') }, texA: tex(), texB: tex() }
+    glRef.current = { gl, u: { Res: u('uRes'), Src: u('uSrc'), Img: u('uImg'), Sh: u('uSh'), Rad: u('uRad'), Bw: u('uBw'), Tx: u('uTx'), Ty: u('uTy'), Axis: u('uAxis'), Right: u('uRight'), Down: u('uDown'), Fdec: u('uFdec'), Ax0: u('uAx0'), Rt0: u('uRt0'), Dn0: u('uDn0'), Ax1: u('uAx1'), Rt1: u('uRt1'), Dn1: u('uDn1'), TA: u('uTA'), TB: u('uTB') }, texA: tex(), texB: tex() }
     gl.clearColor(0, 0, 0, 0)
     dirtyRef.current = true
   }, [])
@@ -686,7 +694,6 @@ function VirtPip({ vref, name, vc, pip, onSteer }) {
     gl.uniform3fv(u.Ax0, Float32Array.from(L[0].axis)); gl.uniform3fv(u.Rt0, Float32Array.from(L[0].right)); gl.uniform3fv(u.Dn0, Float32Array.from(L[0].down))
     gl.uniform3fv(u.Ax1, Float32Array.from(L[1].axis)); gl.uniform3fv(u.Rt1, Float32Array.from(L[1].right)); gl.uniform3fv(u.Dn1, Float32Array.from(L[1].down))
     gl.uniform2f(u.Fdec, (vc.src_w / 2) / ((L[0].half_fov_deg * Math.PI) / 180), (vc.src_w / 2) / ((L[1].half_fov_deg * Math.PI) / 180))
-    gl.uniform2f(u.Hf, L[0].half_fov_deg, L[1].half_fov_deg)   // feather margins read these too (blend_weight mirror)
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texA); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a)
     gl.uniform1i(u.TA, 0)
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texB); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, b)
@@ -934,8 +941,8 @@ function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, prev
             <button onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync + 0.25).toFixed(2))) })}>+</button>
           </div>
         </label>
-        {/* the two mount degrees of freedom footage CANNOT reveal (razor-thin lens overlap): roll about the
-            aft axis + storage chirality — pilot-set, live here, persisted by Apply (see virtcam.py) */}
+        {/* what the file does NOT carry and footage CANNOT reveal: roll about the aft axis + the storage
+            chirality flip of BOTH tracks — pilot-set, live here, persisted by Apply (see virtcam.py) */}
         <label className="field"><span>Seam roll (°)</span>
           <div className="stepper">
             <button onClick={() => onMount({ roll: +(mount.roll - 5).toFixed(1) })}>−</button>
@@ -943,7 +950,7 @@ function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, prev
             <button onClick={() => onMount({ roll: +(mount.roll + 5).toFixed(1) })}>+</button>
           </div>
         </label>
-        <button className={mount.mirrored ? 'on' : ''} title="The aft lens is stored left-right flipped — negate its right vector (fixes content that flows backwards across the seam)" onClick={() => onMount({ mirrored: !mount.mirrored })}>Mirror aft lens</button>
+        <button className={mount.mirrored ? 'on' : ''} title="Both lens tracks are stored left-right flipped — negate their right vectors (fixes content that flows backwards across the seam)" onClick={() => onMount({ mirrored: !mount.mirrored })}>Mirror tracks</button>
       </>)}
     </div>
     </>
@@ -987,6 +994,7 @@ function RunDetail({ name, back }) {
   const [zoomV, setZoomV] = useState(null)
   const [pipV, setPipV] = useState(null) // perspective PiP knobs {yaw,pitch,zoom,aspect,sync} (live; Apply persists)
   const [mountV, setMountV] = useState(null) // pilot lens-B mount edits {roll, mirrored} (live; Apply persists)
+  const [audioV, setAudioV] = useState(null) // burned-clip mic pick "main"|"raw" (Apply persists; live player always plays the mp4's sound)
   const offCur = offV ?? cfg?.gps_offset_s ?? detail?.gps?.clock?.offset_s ?? 0
   const tailCur = tailV ?? cfg?.tail_s ?? TAIL_S
   const headCur = headV ?? cfg?.head_s ?? HEAD_S
@@ -995,19 +1003,21 @@ function RunDetail({ name, back }) {
                    zoom: pipV?.zoom ?? cfg?.pip_zoom ?? 1, aspect: pipV?.aspect ?? cfg?.pip_aspect ?? 1,
                    sync: pipV?.sync ?? cfg?.pip_sync_s ?? 0 }
   const mountCur = { roll: mountV?.roll ?? cfg?.pip_mount_roll_deg ?? 0, mirrored: mountV?.mirrored ?? !!cfg?.pip_mount_mirrored }
-  // the stored virtcam doc carries the factory mount TILT as parsed; the two unmeasurable DOFs (lens B's roll
-  // about its own axis, its storage chirality) are applied HERE at use time — identical math to
-  // virtcam.mount_basis at burn time, so live preview and burned clips agree by construction.
+  const audioCur = audioV ?? cfg?.audio_source ?? "main" // which mic BURNED clips carry (live player always plays the mp4's own sound)
+  // the stored virtcam doc carries the factory mount TILT as parsed; what footage cannot reveal (the chirality
+  // flip of both tracks, lens B's roll about its own axis) is applied HERE at use time — identical math to
+  // virtcam.edit_bases at burn time, so live preview and burned clips agree by construction. Every direction
+  // then renders from ONE lens (argmin off-axis angle — select_weight), never a blend: parallax.
   const vcEff = useMemo(() => {
     const v = detail?.gps?.virtcam || null
     if (!v?.lenses) return v
-    return { ...v, lenses: [v.lenses[0], mountBasis(v.lenses[1], mountCur.roll, mountCur.mirrored)] }
+    return { ...v, lenses: editBases(v.lenses, mountCur.roll, mountCur.mirrored) }
   }, [detail, mountCur.roll, mountCur.mirrored])
 
   async function applySettings() {
     try {
-      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur), pip_yaw_deg: Number(pipCur.yaw), pip_pitch_deg: Number(pipCur.pitch), pip_zoom: Number(pipCur.zoom), pip_aspect: Number(pipCur.aspect), pip_sync_s: Number(pipCur.sync), pip_mount_roll_deg: Number(mountCur.roll), pip_mount_mirrored: !!mountCur.mirrored })
-      setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null); setMountV(null)
+      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur), pip_yaw_deg: Number(pipCur.yaw), pip_pitch_deg: Number(pipCur.pitch), pip_zoom: Number(pipCur.zoom), pip_aspect: Number(pipCur.aspect), pip_sync_s: Number(pipCur.sync), pip_mount_roll_deg: Number(mountCur.roll), pip_mount_mirrored: !!mountCur.mirrored, audio_source: audioCur })
+      setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null); setMountV(null); setAudioV(null)
       setDetail(null) // re-analysis started -> clear so the poll effect tracks the new job
       setReload((r) => r + 1)
     } catch (e) { setErr(String(e)) }
@@ -1067,7 +1077,7 @@ function RunDetail({ name, back }) {
           <h3 style={{ marginTop: 0 }}>🎬 Full footage — live HUD</h3>
           <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} vc={vcEff} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} pip={pipCur} onPip={(patch) => setPipV({ ...pipCur, ...patch })} mount={mountCur} onMount={(patch) => setMountV({ ...mountCur, ...patch })} />
           <p className="hint" style={{ margin: '6px 0 0' }}>
-            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the row BELOW the footage: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources. The lens mount TILT ships factory-calibrated inside each .insv and the pipeline applies it, but if overlap content still kinks at the seam, nudge Seam roll or toggle Mirror aft lens — footage cannot measure those two mount degrees of freedom (the lenses share only a razor-thin band), so they are yours to dial against real content. Apply persists everything and re-burns.</p>
+            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the row BELOW the footage: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources. The PiP stitches both fisheye tracks into ONE view: every direction renders from whichever lens sees it more head-on — a hard cut, never a blend (the lenses sit centimetres apart, so near content can NEVER align across both views; parallax). The mount TILT ships factory-calibrated inside each .insv and the pipeline applies it; what no file carries (lens B's roll about its own axis, the chirality flip of both tracks) is yours to dial against real content with Seam roll / Mirror tracks. Burned clips carry the mic you pick (mp4 or insv); the live player always plays the mp4's own sound. Apply persists everything and re-burns.</p>
           <div className="settings">
             <label className="field"><span>Clock offset (s)</span>
               <div className="stepper">
@@ -1097,9 +1107,15 @@ function RunDetail({ name, back }) {
                 <button onClick={() => setZoomV(Math.min(4, Math.max(0.25, +(zoomCur + 0.25).toFixed(2))))}>+</button>
               </div>
             </label>
+            {/* which mic the BURNED clips carry — live preview always plays the mp4's own sound */}
+            <div className="btnrow" role="group" aria-label="burned-clip audio">
+              {[['main', 'mp4 mic'], ['raw', 'insv mic']].map(([a, lab]) => (
+                <button key={a} className={audioCur === a ? 'on' : ''} onClick={() => setAudioV(a)}>{lab}</button>
+              ))}
+            </div>
             <button className="primary" style={{ marginTop: 0 }} onClick={applySettings}>Apply &amp; re-burn</button>
-            {(offV != null || tailV != null || headV != null || zoomV != null || pipV != null || mountV != null) && (
-              <button className="link" onClick={() => { setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null); setMountV(null) }}>discard</button>
+            {(offV != null || tailV != null || headV != null || zoomV != null || pipV != null || mountV != null || audioV != null) && (
+              <button className="link" onClick={() => { setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null); setMountV(null); setAudioV(null) }}>discard</button>
             )}
           </div>
         </div>

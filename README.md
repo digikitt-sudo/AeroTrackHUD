@@ -8,11 +8,11 @@ confirm the alignment it burns the SAME HUD into deterministic takeoff / landing
 the run folder also holds raw Insta360 masters (`.insv`), their embedded IMU becomes MEASURED bank/pitch/g —
 fitted against the track with evidence gates, never assumed — and their dual fisheye video becomes a
 pilot-steered PERSPECTIVE picture-in-picture steerable, zoomable and resizable live; its lens mount TILT ships
-factory-calibrated inside every .insv (per-lens yaw/pitch tilt angles the parser reads), while the two mount
-degrees of freedom footage CANNOT reveal (aft-lens roll about its own axis, storage chirality) are honest pilot
-knobs; BOTH lenses
-feed every PiP pixel with a feathered blend weight, so content crossing the seam between the two hemispheres
-fades across the true overlap band — ONCE, in the right place.
+factory-calibrated inside every .insv (per-lens yaw/pitch tilt angles the parser reads), while what no file
+carries (aft-lens roll about its own axis, the storage chirality flip) are honest pilot knobs. Every direction
+is rendered by exactly ONE lens — whichever sees it most head-on — a hard cut, never a blend: the lenses sit
+centimetres apart, so near content can never align across both views (parallax). Burned clips carry whichever
+mic you pick (mp4 or insv).
 
 ## Screenshots
 
@@ -44,18 +44,20 @@ flight_video.mp4 (+ more files → stitched full.mp4)   track.csv (ForeFlight lo
    (optional, same .insv) perspective PiP: each master stream-copies into per-lens mp4s; a pinhole view
          (mild barrel) is warped out of the two ~182° fisheye tracks — equidistant radial model CONFIRMED
          by landmark triangulation — oriented by the pilot's look direction (yaw/pitch degrees right/up of
-         the nose), magnified and reshaped by live knobs. The lens MOUNT is factory-calibrated per unit:
+         the nose), magnified and reshaped by live knobs. The lens MOUNT tilt is factory-calibrated per unit:
          every .insv trailer carries, per lens, small yaw/pitch tilt angles against a shared canonical
          (IMU-chip) frame; virtcam composes them exactly as the reference pipeline does (aft lens gets an
-         explicit 180° flip about canonical Y). Real units sit ~1.7° off ideal back-to-back — precisely
-         the seam doubling this replaces. Deliberately NOT refined from footage: the sky both lenses share is
-         a razor-thin band of smooth content — synthetic-scene tests proved no mount shift is distinguishable
-         there, so any footage-"measured" residual would be fabricated (Studio trusts these same numbers too).
-         What NO file carries and footage cannot reveal — lens B's roll about its own axis and its storage
-         chirality — are two honest pilot knobs (Seam roll / Mirror aft lens), applied at use time with identical
-         math on both surfaces. Both lenses feed every pixel and one blend weight smoothsteps across the true
-         overlap band, so
-         content FADES across the seam instead of snapping at a hard cut. Body-fixed like a real mounted
+         explicit 180° flip about canonical Y). Real units sit ~1.7° off ideal back-to-back — reach
+         91.1°+89.1° against axes ~178.3° apart leaves a shared band only ~1.9° wide, and every direction is
+         rendered by exactly ONE lens (argmin of off-axis angle) — a hard CUT, never a blend: the lenses sit
+         centimetres apart, so near content cannot align across both views under any rotation (parallax), and
+         mixing two offset copies of one scene ghosts at the seam. The tilt is deliberately NOT refined from
+         footage: synthetic-scene tests proved no mount shift is distinguishable on that razor band, so any
+         footage-"measured" residual would be fabricated (Studio trusts these same numbers too).
+         What NO file carries and footage cannot reveal — lens B's roll about its own axis and the chirality
+         flip of BOTH tracks — are honest pilot knobs (Seam roll / Mirror tracks), applied at use time with
+         identical math on both surfaces. Burned clips carry whichever mic you pick (mp4 or insv); the live
+         player always plays the mp4's own sound. Body-fixed like a real mounted
          camera: the PiP horizon banks with the aircraft
                                       │
                                       ▼
@@ -134,15 +136,20 @@ re-burns all of them.
   (IMU-chip) frame — cross-confirmed field-wide by an independent open-source X5 pipeline that reproduces
   Insta360 Studio output with exactly these fields. Lens A's translation reads exactly 0,0,0: its image frame
   IS the body gauge. A file whose calibration carries no mount block says so and stores the idealized guess instead.
-- The factory mount is NOT refined from footage — that is an honest limit, not laziness: with axes ~178° apart
-  the sky both lenses share is a razor-thin band of smooth content, and synthetic-scene tests proved every
+- The factory mount tilt is NOT refined from footage — that is an honest limit, not laziness: with axes ~178° apart
+  the band both lenses share is only ~1.9° wide and its content is smooth, and synthetic-scene tests proved every
   candidate shift correlates just as well as the truth there. A footage-"measured" residual would be noise
   dressed as data, so it is refused outright; the factory numbers stand (exactly what Insta360 Studio trusts).
-- Two mount degrees of freedom are in NO file and unmeasurable from footage by the same proof: lens B's ROLL about
-  its own axis and its storage CHIRALITY (is its u-axis flipped?). They are honest pilot knobs — pip_mount_roll_deg
-  rotates the stored aft basis, pip_mount_mirrored negates its right vector — applied at use time on both surfaces,
-  dialed against real content where it crosses the seam.
+- The overlap is CUT, never blended: two lenses centimetres apart cannot agree on NEAR content under any rotation
+  (parallax), so a feather there ghosts. Every direction renders from exactly one lens — whichever sees it most
+  head-on — and distant content crosses the cut line continuous by construction.
+- What no file carries is pilot-owned, not faked: lens B's ROLL about its own axis and the storage CHIRALITY flip
+  of both tracks are unmeasurable from footage by the same proof. pip_mount_roll_deg rotates the stored aft basis,
+  pip_mount_mirrored negates both right vectors — applied at use time on both surfaces, dialed against real
+  content where it crosses the seam.
 - PiP zoom magnifies at the SAME focal — it never fabricates detail.
+- Burned clips carry whichever mic the pilot picks (mp4 footage or insv master, time-mapped like its video);
+  a master without an audio track honestly yields silence, and the live player always plays the mp4's own sound.
 - No-fix sentinel altitudes are dropped and counted; channels blank out when coverage lapses >5 s — never invented.
 - Runway geometry comes from the real OurAirports dataset (TRUE bearings), cached per run as `field.json`.
 
