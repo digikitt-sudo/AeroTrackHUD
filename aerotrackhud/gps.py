@@ -779,10 +779,10 @@ def process_run(run_dir):
             # the lenses sit centimetres apart, so near content never aligns — parallax). The tilt is deliberately
             # NOT refined from footage: synthetic-scene tests proved no mount shift is distinguishable on that
             # razor band, so any "measured" residual would be fabricated. What the file does NOT carry (lens B's
-            # roll about its own axis, the storage chirality flip of both tracks) is equally unmeasurable and
-            # stays honest pilot knobs (pip_mount_roll_deg / pip_mount_mirrored), applied at USE time by
-            # virtcam.edit_bases on both surfaces. Files/caches without a mount block fall back to the idealized
-            # guess, honestly labeled.
+            # roll about its own axis, the storage chirality flip of both tracks, and where the cut line should
+            # fall — a bias) is equally unmeasurable and stays honest pilot knobs (pip_mount_roll_deg /
+            # pip_mount_mirrored / pip_seam_shift_deg), applied at USE time by virtcam on both surfaces.
+            # Files/caches without a mount block fall back to the idealized guess, honestly labeled.
             groups = next((c.get("lenses") or [] for c in cals
                            if len(c.get("lenses") or []) == 2
                            and all("yaw_deg" in g and "pitch_deg" in g for g in c["lenses"])), [])
@@ -794,9 +794,11 @@ def process_run(run_dir):
                                              "refined from footage — shared band ~1.9° too thin to discriminate. "
                                              "Every direction renders from ONE lens (argmin of off-axis angle, "
                                              "never a blend — parallax across the lens separation cannot align "
-                                             "near content). Lens B's roll about its own axis and the chirality "
-                                             "flip of both tracks are NOT in any file and unmeasurable — pilot "
-                                             "knobs pip_mount_roll_deg / pip_mount_mirrored, applied at use time"}
+                                             "near content). Lens B's roll about its own axis, the chirality "
+                                             "flip of both tracks, and WHERE the cut line falls (a bias; roll/"
+                                             "mirror leave the axes, hence the boundary, untouched) are NOT in "
+                                             "any file and unmeasurable — pilot knobs pip_mount_roll_deg / "
+                                             "pip_mount_mirrored / pip_seam_shift_deg, applied at use time"}
             else:
                 hfs = [float(l["half_fov_deg"]) for l in (cals[0].get("lenses") or []) if "half_fov_deg" in l] \
                     if cals else []

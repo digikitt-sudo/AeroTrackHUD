@@ -4,9 +4,9 @@ The whole product is: align the pilot's GPS track log to the footage clock, floa
 the full footage in the browser, and (once the alignment is confirmed) burn it into takeoff/landing/
 cruise highlights. What a run needs from the PILOT is only the camera-clock offset (None = auto-align
 it yourself; persisting one unlocks burning) plus the trail windows + zoom and — on runs with raw masters —
-the perspective PiP look direction, zoom, canvas aspect, cross-source time sync, the two mount degrees of
-freedom footage cannot measure (lens B's roll about its own axis, storage chirality), and which mic burned
-clips carry: nothing else. Field
+the perspective PiP look direction, zoom, canvas aspect, cross-source time sync, what footage cannot measure
+(lens B's roll about its own axis, storage chirality, and where the lens cut line falls — a bias), and which
+mic burned clips carry: nothing else. Field
 elevation is NOT configured anymore: the same cached OurAirports lookup that supplies runway geometry
 (field.json) carries the airport elevation, so AGL grounds itself with zero pilot input.
 """
@@ -49,6 +49,11 @@ class RunConfig:
                                 # firmware convention stores both tracks left-right flipped, so it flips both;
                                 # lens A is the gauge — only its chirality can differ). Applied at use time by
                                 # virtcam.edit_bases on both surfaces, exactly like roll
+    pip_seam_shift_deg: float = 0.0  # bias on the CUT line between the lenses (degrees): positive hands more
+                                # directions to lens A (the forward gauge; boundary sits at theta_A ≈ 90° + shift/2).
+                                # Where the seam falls is set by the factory axis tilt alone — roll and mirror
+                                # CANNOT move it (both leave the axes, hence the argmin boundary, untouched) — so
+                                # this bias is the honest dial for it; applied at use time on both surfaces
     audio_source: str = "main"  # which mic the BURNED clips carry: "main" = the mp4 footage's own track (the
                                 # default); "raw" = the paired .insv master's audio, shifted onto main-local time
                                 # with the same p = m + K + sync mapping as its video. Live preview always plays

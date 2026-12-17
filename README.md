@@ -9,7 +9,8 @@ the run folder also holds raw Insta360 masters (`.insv`), their embedded IMU bec
 fitted against the track with evidence gates, never assumed — and their dual fisheye video becomes a
 pilot-steered PERSPECTIVE picture-in-picture steerable, zoomable and resizable live; its lens mount TILT ships
 factory-calibrated inside every .insv (per-lens yaw/pitch tilt angles the parser reads), while what no file
-carries (aft-lens roll about its own axis, the storage chirality flip) are honest pilot knobs. Every direction
+carries (aft-lens roll about its own axis, the storage chirality flip, where the cut line falls) are honest
+pilot knobs. Every direction
 is rendered by exactly ONE lens — whichever sees it most head-on — a hard cut, never a blend: the lenses sit
 centimetres apart, so near content can never align across both views (parallax). Burned clips carry whichever
 mic you pick (mp4 or insv).
@@ -54,9 +55,10 @@ flight_video.mp4 (+ more files → stitched full.mp4)   track.csv (ForeFlight lo
          mixing two offset copies of one scene ghosts at the seam. The tilt is deliberately NOT refined from
          footage: synthetic-scene tests proved no mount shift is distinguishable on that razor band, so any
          footage-"measured" residual would be fabricated (Studio trusts these same numbers too).
-         What NO file carries and footage cannot reveal — lens B's roll about its own axis and the chirality
-         flip of BOTH tracks — are honest pilot knobs (Seam roll / Mirror tracks), applied at use time with
-         identical math on both surfaces. Burned clips carry whichever mic you pick (mp4 or insv); the live
+         What NO file carries and footage cannot reveal — lens B's roll about its own axis, the chirality
+         flip of BOTH tracks, and WHERE the cut line falls (a bias; roll/mirror leave the axes, hence the
+         boundary, untouched) — are honest pilot knobs (Seam roll / Mirror tracks / Seam shift), applied at use
+         time with identical math on both surfaces. Burned clips carry whichever mic you pick (mp4 or insv); the live
          player always plays the mp4's own sound. Body-fixed like a real mounted
          camera: the PiP horizon banks with the aircraft
                                       │
@@ -143,10 +145,11 @@ re-burns all of them.
 - The overlap is CUT, never blended: two lenses centimetres apart cannot agree on NEAR content under any rotation
   (parallax), so a feather there ghosts. Every direction renders from exactly one lens — whichever sees it most
   head-on — and distant content crosses the cut line continuous by construction.
-- What no file carries is pilot-owned, not faked: lens B's ROLL about its own axis and the storage CHIRALITY flip
-  of both tracks are unmeasurable from footage by the same proof. pip_mount_roll_deg rotates the stored aft basis,
-  pip_mount_mirrored negates both right vectors — applied at use time on both surfaces, dialed against real
-  content where it crosses the seam.
+- What no file carries is pilot-owned, not faked: lens B's ROLL about its own axis, the storage CHIRALITY flip
+  of both tracks, and where the CUT line falls are unmeasurable from footage by the same proof. pip_mount_roll_deg
+  rotates the stored aft basis, pip_mount_mirrored negates both right vectors, pip_seam_shift_deg biases the cut
+  line (positive = forward lens A wins more directions; roll/mirror CANNOT move that line — both leave the axes)
+  — applied at use time on both surfaces, dialed against real content where it crosses the seam.
 - PiP zoom magnifies at the SAME focal — it never fabricates detail.
 - Burned clips carry whichever mic the pilot picks (mp4 footage or insv master, time-mapped like its video);
   a master without an audio track honestly yields silence, and the live player always plays the mp4's own sound.

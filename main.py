@@ -5,7 +5,7 @@ Usage:
     python main.py <flight_video.mp4|.insv> [more files ...] [--run-name NAME]
                    [--offset 12.5] [--tail 180] [--head 60] [--zoom 1]
                    [--pip-yaw 0] [--pip-pitch 0] [--pip-zoom 1] [--pip-aspect 1] [--pip-sync 0]
-                   [--pip-mount-roll 0] [--pip-mirror / --no-pip-mirror] [--audio main|raw]
+                   [--pip-mount-roll 0] [--pip-mirror / --no-pip-mirror] [--seam-shift 0] [--audio main|raw]
 
 Multiple MAIN (mp4) inputs are stitched into ONE continuous timeline (segment offsets accumulate) —
 e.g. a flight recorded across two split files. Raw .insv masters may ride along: they are never stitched,
@@ -13,8 +13,9 @@ their embedded IMU becomes measured bank/pitch/g once attitude.fit gates pass (p
 order), and their dual-fisheye video becomes the pilot-steered perspective PiP (--pip-yaw/--pip-pitch =
 degrees right/up of the nose to look; --pip-zoom magnifies; --pip-aspect widens at fixed focal; body-fixed
 like a real mounted camera — the lens mount TILT is not a setting: it ships factory-calibrated inside each
-.insv and the pipeline reads it; but lens B's roll about its own axis (--pip-mount-roll) and the storage
-chirality flip of BOTH tracks (--pip-mirror / --no-pip-mirror) are NOT in any file and unmeasurable from
+.insv and the pipeline reads it; but lens B's roll about its own axis (--pip-mount-roll), the storage chirality
+flip of BOTH tracks (--pip-mirror / --no-pip-mirror), and WHERE the cut line between the lenses falls
+(--seam-shift, positive = forward lens A wins more directions) are NOT in any file and unmeasurable from
 footage, so they are honest pilot knobs applied at use time; --pip-sync fine-adjusts time between the two
 sources; --audio picks which mic burned clips carry).
 The pilot's ForeFlight track
@@ -49,6 +50,7 @@ def main(argv=None):
     parser.add_argument("--pip-sync", dest="pip_sync", type=float, default=None, help="Fine time adjust between the main footage and the raw fisheye source in seconds (default 0): shared content must land in step across the seam")
     parser.add_argument("--pip-mount-roll", dest="pip_mount_roll", type=float, default=None, help="Rotate the aft lens's stored frame about its own axis by this many degrees (default 0) — footage cannot measure this mount degree of freedom, so you dial it against real content")
     parser.add_argument("--pip-mirror", dest="pip_mirror", action=argparse.BooleanOptionalAction, default=None, help="Both lens tracks are stored left-right flipped: negate their right vectors (fixes content that flows backwards across the seam)")
+    parser.add_argument("--seam-shift", dest="seam_shift", type=float, default=None, help="Bias the CUT line between the lenses (degrees; positive = forward lens A wins more directions). Roll/mirror cannot move this line — only a bias can")
     parser.add_argument("--audio", dest="audio_source", choices=["main", "raw"], default=None, help="Which mic burned clips carry: main = the mp4 footage's own track (default); raw = the paired .insv master's audio, time-mapped like its video")
     args = parser.parse_args(argv)
 
@@ -85,6 +87,8 @@ def main(argv=None):
         cfg.pip_mount_roll_deg = args.pip_mount_roll
     if args.pip_mirror is not None:
         cfg.pip_mount_mirrored = args.pip_mirror
+    if args.seam_shift is not None:
+        cfg.pip_seam_shift_deg = args.seam_shift
     if args.audio_source is not None:
         cfg.audio_source = args.audio_source
     save_run_config(run_dir, cfg)

@@ -820,15 +820,15 @@ def render_clips(run_dir: str) -> list:
     lut = None
     if vcfg and vcfg.get("lenses"):
         # Stored bases carry the per-unit factory mount tilt parsed at analysis time by gps.py; what footage
-        # cannot reveal (the shared-band CUT position rides on lens B's true orientation: roll about its own
-        # axis, and storage chirality — both pilot knobs) is applied HERE at use time — identical math to
-        # web/src editBases(), so live preview and burned pixels agree by construction. Each direction then
-        # renders from exactly ONE lens (select_weight's argmin), never a blend: the lenses sit centimetres
-        # apart, so near content cannot align across both views under any rotation (parallax).
+        # cannot reveal (lens B's roll about its own axis, storage chirality, and WHERE the cut line falls —
+        # a bias only the pilot can dial against real content) is applied HERE at use time — identical math to
+        # web/src editBases() + uBias, so live preview and burned pixels agree by construction. Each direction
+        # then renders from exactly ONE lens (select_weight's biased argmin), never a blend: the lenses sit
+        # centimetres apart, so near content cannot align across both views under any rotation (parallax).
         lenses = virtcam.edit_bases(vcfg["lenses"], cfg.pip_mount_roll_deg, cfg.pip_mount_mirrored)
         lut = virtcam.source_lut(lenses, int(vcfg["src_w"]), int(vcfg["src_h"]),
                                  cfg.pip_yaw_deg, cfg.pip_pitch_deg, cfg.pip_zoom, cfg.pip_aspect,
-                                 round(virtcam.IMG * k * _SS))
+                                 round(virtcam.IMG * k * _SS), float(cfg.pip_seam_shift_deg))
 
     out_dir = os.path.join(run_dir, "highlights")
     os.makedirs(out_dir, exist_ok=True)

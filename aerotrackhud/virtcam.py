@@ -21,13 +21,13 @@ X5 pipeline uses to reproduce Studio output. GAUGE: body frame := lens A's image
 D̂ = down_A; lens A's basis is therefore exactly DEFAULT_BASES[0] forever (a gauge constant, not a guess),
 and the factory angles only ever say how lens B hangs relative to it (~1.7° off ideal back-to-back on real
 units — exactly the size of the seam doubling this replaced). DEFAULT_BASES[1] survives only as the honest
-fallback when a file carries no mount block. TWO mount degrees of freedom are NOT in any file and CANNOT be
-measured from footage (the shared sky band is too thin and its content too smooth — synthetic-scene tests
-proved every candidate scores as well as the truth there): lens B's ROLL about its own axis and its storage
-CHIRALITY (whether the tracks are stored u-flipped). They are honest pilot knobs —
-pip_mount_roll_deg / pip_mount_mirrored — applied at USE time by edit_bases() on top of whatever basis the
-doc stores (mirror flips BOTH tracks; roll rotates lens B only), so burn and browser run identical math and
-undo is just dialing back. The view direction is
+fallback when a file carries no mount block. What NO file carries and footage CANNOT measure (the shared band
+is too thin and its content too smooth — synthetic-scene tests proved every candidate scores as well as the
+truth there) stays honest pilot knobs: lens B's ROLL about its own axis, the tracks' storage CHIRALITY
+(whether they are stored u-flipped), and WHERE the cut line falls (a bias — roll/mirror cannot move it, both
+leave the two axes untouched). pip_mount_roll_deg / pip_mount_mirrored / pip_seam_shift_deg are applied at
+USE time by edit_bases() on top of whatever basis the doc stores (mirror flips BOTH tracks; roll rotates
+lens B only), so burn and browser run identical math and undo is just dialing back. The view direction is
 BODY-fixed like a real mounted camera: when the aircraft banks, the PiP horizon banks. That is why virtcam
 needs no attitude channels at all — the footage content already moves with attitude.
 
@@ -179,25 +179,29 @@ def undistort(rd):
     return 0.5 * (lo + hi)
 
 
-def select_weight(theta_a: np.ndarray, theta_b: np.ndarray) -> np.ndarray:
+def select_weight(theta_a: np.ndarray, theta_b: np.ndarray, shift_deg: float = 0.0) -> np.ndarray:
     """SELECTION weight w in {0,1} for lens A (the browser shader computes the identical rule). Each direction
     on the sphere is rendered by exactly ONE lens — whichever sees it more head-on: w = 1 where theta_a <=
-    theta_b, else 0. The overlap band (~1.9° wide: reach 91.107+89.107=180.214° against axes ~178.3° apart) is
-    CUT at its middle instead of blended — two lenses centimetres apart cannot agree on NEAR content under any
-    rotation (parallax), so a feather there ghosts; a cut switches sources cleanly and distant content crosses
-    continuous. Directions inside neither reach sample black disk-corner either way."""
-    return np.where(theta_a <= theta_b, 1.0, 0.0)
+    theta_b + shift, else 0. The overlap band (~1.9° wide: reach 91.107+89.107=180.214° against axes ~178.3°
+    apart) is CUT at its middle instead of blended — two lenses centimetres apart cannot agree on NEAR content
+    under any rotation (parallax), so a feather there ghosts; a cut switches sources cleanly and distant
+    content crosses continuous. Directions inside neither reach sample black disk-corner either way. shift_deg
+    (pilot knob pip_seam_shift_deg) BIASES that line: positive hands more directions to lens A — for opposed
+    axes the boundary sits at theta_A ≈ 90° + shift/2, so this is the honest dial for WHERE the seam falls;
+    roll and mirror cannot move it (both leave the two AXES, hence the argmin boundary, untouched)."""
+    return np.where(theta_a <= theta_b + math.radians(float(shift_deg)), 1.0, 0.0)
 
 
 def source_lut(lenses: list, src_w: int, src_h: int, yaw_deg: float, pitch_deg: float,
-               zoom: float, aspect: float, n_h: int) -> dict:
+               zoom: float, aspect: float, n_h: int, seam_deg: float = 0.0) -> dict:
     """Precomputed gather map for the WHOLE run: every pixel of the perspective canvas (n_h rows x
     round(n_h*aspect) cols) -> bilinear weights (integer corners + fractions) into the hstacked decode frame
     [lens0 | lens1] FOR BOTH DISKS plus one selection weight per pixel. Resolution-independent by construction:
     qx/qy are normalized pinhole coords built from tan(FOV/2)/zoom per axis, and pixel centers sample at
     (i+0.5)/n on both surfaces. Lens bases come from the doc as already edited by edit_bases() at the call
     site (factory angles + pilot roll/mirror knobs, or DEFAULT_BASES when a file carries no mount block);
-    lens selection is select_weight's hard argmin — each direction rendered by its most frontal lens."""
+    lens selection is select_weight's hard argmin biased by seam_deg — each direction rendered by its most
+    frontal lens, and WHERE that line falls is the pilot's dial (roll/mirror cannot move it: both keep axes)."""
     axis_v, right_v, down_v = view_basis(yaw_deg, pitch_deg)
     t_y = math.tan(math.radians(FOV_DEG / 2.0)) / zoom          # vertical half-extent in pinhole units
     t_x = t_y * aspect                                          # same focal -> wider canvas sees proportionally more
@@ -213,7 +217,7 @@ def source_lut(lenses: list, src_w: int, src_h: int, yaw_deg: float, pitch_deg: 
 
     cx, cy = (src_w - 1) / 2.0, (src_h - 1) / 2.0
     thetas, projs = [], []
-    for b in lenses:                        # BOTH disks supply every pixel; the weight decides the mix
+    for b in lenses:                        # BOTH disks gather every pixel; the 0/1 weight picks ONE source
         a, m, dn = b["axis"], b["right"], b["down"]
         c = d[0] * a[0] + d[1] * a[1] + d[2] * a[2]
         theta_f = np.arccos(np.clip(c, -1.0, 1.0))          # equidistant off-axis angle
@@ -224,7 +228,7 @@ def source_lut(lenses: list, src_w: int, src_h: int, yaw_deg: float, pitch_deg: 
         scale = f_dec * theta_f / np.maximum(rho, 1e-9)     # rs/rho; rho->0 pulls the offset to 0 anyway
         thetas.append(theta_f)
         projs.append((cx + du * scale, cy + dv * scale))    # in each disk's OWN coords (browser has 2 textures)
-    w = select_weight(thetas[0], thetas[1])   # radians vs radians — argmin is unit-free
+    w = select_weight(thetas[0], thetas[1], seam_deg)   # radians vs radians — argmin is unit-free
     lut = {"w": w.astype(np.float32)[..., None]}
     for tag, (xs, ys) in zip(("a", "b"), projs):            # integer bilinear corners + fractions per lens
         x0 = np.clip(np.floor(xs).astype(np.int32), 0, src_w - 1)

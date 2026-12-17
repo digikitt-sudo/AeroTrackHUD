@@ -498,8 +498,8 @@ const signed = (v, d) => { const s = Number(v).toFixed(d); return Number(s) >= 0
 // bilinear at integer source positions (NEAREST textures + texel-center convention) so both surfaces sample
 // identical pixels. Lens bases come straight from the doc — factory-calibrated per unit inside each .insv
 // (virtcam.factory_bases). What footage cannot reveal (the chirality flip of BOTH tracks, lens B's roll about
-// its own axis) are pilot knobs: editBases()/mountBasis() below apply them at use time with math IDENTICAL
-// to virtcam.edit_bases.
+// its own axis, and the cut-line bias) are pilot knobs: editBases()/mountBasis() below apply them at use time
+// with math IDENTICAL to virtcam.edit_bases; uBias carries pip_seam_shift_deg into select_weight's mirror.
 
 export const PIP_IMG = 384, PIP_PAD = 6, PIP_DX = 8, PIP_DY = 10, PIP_RAD = 8 // mirrors virtcam.py
 const PIP_FOV = 60.0                            // design FOV at zoom x1 (virtcam.FOV_DEG)
@@ -548,7 +548,7 @@ function viewBasis(yawDeg, pitchDeg) {
 const PIP_VS = `attribute vec2 aPos; void main(){ gl_Position = vec4(aPos, 0.0, 1.0); }`
 const PIP_FS = `precision highp float;
 uniform sampler2D uTA, uTB; uniform vec2 uRes, uSrc; uniform vec4 uImg, uSh;
-uniform float uRad, uBw, uTx, uTy; uniform vec3 uAxis, uRight, uDown; uniform vec2 uFdec;
+uniform float uRad, uBw, uTx, uTy; uniform vec3 uAxis, uRight, uDown; uniform vec2 uFdec; uniform float uBias;
 uniform vec3 uAx0, uRt0, uDn0, uAx1, uRt1, uDn1;   // the two lens bases (factory mount, footage-corrected) in body coords
 const float K2 = -0.06;                       // mirrors virtcam.K2 (bisection below solves rd = r(1+K2r^2))
 float cover(vec2 p, vec4 box, float r){       // rounded-rect coverage, ~1px AA edge (PIL: SS raster + Lanczos)
@@ -585,10 +585,10 @@ void main(){
     float tfb = acos(clamp(dot(d,uAx1),-1.0,1.0)), rb = max(length(wb), 1e-9);
     vec2 pxA = cc + wa*(uFdec.x*tfa/ra), pxB = cc + wb*(uFdec.y*tfb/rb);
     // SELECTION weight for lens A — identical rule to virtcam.select_weight: each direction renders from the
-    // ONE lens that sees it most head-on (argmin of off-axis angle), hard cut at theta_A == theta_B. Never a
-    // blend: the lenses sit centimetres apart, so near content cannot align across both views under ANY
-    // rotation (parallax) — a feather there ghosts exactly at the seam.
-    float wA = tfa <= tfb ? 1.0 : 0.0;
+    // ONE lens that sees it most head-on (argmin of off-axis angle), hard cut at theta_A == theta_B + bias
+    // (uBias in radians; the pilot's seam-shift knob). Never a blend: the lenses sit centimetres apart, so
+    // near content cannot align across both views under ANY rotation (parallax) — a feather there ghosts.
+    float wA = tfa <= tfb + uBias ? 1.0 : 0.0;
     vec3 rgb = bl(uTA, pxA)*wA + bl(uTB, pxB)*(1.0-wA);     // hard cut — virtcam.warp_frame selects the same way
     float aIn = cover(f, vec4(uImg.xy+vec2(uBw), uImg.zw-vec2(uBw)), max(uRad-uBw, 0.5));
     float ring = clamp(aImg - aIn, 0.0, 1.0);               // thin light border (the "picture frame")
@@ -597,7 +597,7 @@ void main(){
   gl_FragColor = outc;
 }`
 
-function VirtPip({ vref, name, vc, pip, onSteer }) {
+function VirtPip({ vref, name, vc, pip, seam, onSteer }) {
   const canvasRef = useRef(null)
   const aRef = useRef(null), bRef = useRef(null) // hidden per-lens players (the browser cannot demux .insv)
   const glRef = useRef(null)                     // {gl, u:{...locations}, texA, texB}
@@ -631,12 +631,12 @@ function VirtPip({ vref, name, vc, pip, onSteer }) {
       return t
     }
     const u = (n) => gl.getUniformLocation(prog, n)
-    glRef.current = { gl, u: { Res: u('uRes'), Src: u('uSrc'), Img: u('uImg'), Sh: u('uSh'), Rad: u('uRad'), Bw: u('uBw'), Tx: u('uTx'), Ty: u('uTy'), Axis: u('uAxis'), Right: u('uRight'), Down: u('uDown'), Fdec: u('uFdec'), Ax0: u('uAx0'), Rt0: u('uRt0'), Dn0: u('uDn0'), Ax1: u('uAx1'), Rt1: u('uRt1'), Dn1: u('uDn1'), TA: u('uTA'), TB: u('uTB') }, texA: tex(), texB: tex() }
+    glRef.current = { gl, u: { Res: u('uRes'), Src: u('uSrc'), Img: u('uImg'), Sh: u('uSh'), Rad: u('uRad'), Bw: u('uBw'), Tx: u('uTx'), Ty: u('uTy'), Axis: u('uAxis'), Right: u('uRight'), Down: u('uDown'), Fdec: u('uFdec'), Bias: u('uBias'), Ax0: u('uAx0'), Rt0: u('uRt0'), Dn0: u('uDn0'), Ax1: u('uAx1'), Rt1: u('uRt1'), Dn1: u('uDn1'), TA: u('uTA'), TB: u('uTB') }, texA: tex(), texB: tex() }
     gl.clearColor(0, 0, 0, 0)
     dirtyRef.current = true
   }, [])
 
-  useEffect(() => { dirtyRef.current = true }, [pip.yaw, pip.pitch, pip.zoom, pip.aspect, pip.sync, vc]) // live knobs + pilot mount edits (vc is a fresh object whenever they move)
+  useEffect(() => { dirtyRef.current = true }, [pip.yaw, pip.pitch, pip.zoom, pip.aspect, pip.sync, seam, vc]) // live knobs + pilot mount edits (vc is a fresh object whenever they move)
 
   function tick() {
     const v = vref.current, a = aRef.current, b = bRef.current, cv = canvasRef.current
@@ -694,6 +694,7 @@ function VirtPip({ vref, name, vc, pip, onSteer }) {
     gl.uniform3fv(u.Ax0, Float32Array.from(L[0].axis)); gl.uniform3fv(u.Rt0, Float32Array.from(L[0].right)); gl.uniform3fv(u.Dn0, Float32Array.from(L[0].down))
     gl.uniform3fv(u.Ax1, Float32Array.from(L[1].axis)); gl.uniform3fv(u.Rt1, Float32Array.from(L[1].right)); gl.uniform3fv(u.Dn1, Float32Array.from(L[1].down))
     gl.uniform2f(u.Fdec, (vc.src_w / 2) / ((L[0].half_fov_deg * Math.PI) / 180), (vc.src_w / 2) / ((L[1].half_fov_deg * Math.PI) / 180))
+    gl.uniform1f(u.Bias, (seam * Math.PI) / 180) // cut-line bias in RADIANS — identical rule to select_weight
     gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, texA); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, a)
     gl.uniform1i(u.TA, 0)
     gl.activeTexture(gl.TEXTURE1); gl.bindTexture(gl.TEXTURE_2D, texB); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, b)
@@ -907,7 +908,7 @@ function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, prev
         onPointerCancel={() => { dragRef.current = null }}
       />
       {/* perspective PiP over the raw dual-fisheye master (live; Apply persists) */}
-      {vc && <VirtPip vref={vref} name={name} vc={vc} pip={pip} onSteer={(y, p) => onPip({ yaw: y, pitch: p })} />}
+      {vc && <VirtPip vref={vref} name={name} vc={vc} pip={pip} seam={mount.seam} onSteer={(y, p) => onPip({ yaw: y, pitch: p })} />}
     </div>
     {/* controls BELOW the footage — presets + knobs; they never overlap the HUD they control */}
     <div className="ctrls">
@@ -951,6 +952,15 @@ function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, prev
           </div>
         </label>
         <button className={mount.mirrored ? 'on' : ''} title="Both lens tracks are stored left-right flipped — negate their right vectors (fixes content that flows backwards across the seam)" onClick={() => onMount({ mirrored: !mount.mirrored })}>Mirror tracks</button>
+        {/* where the cut line falls is set by factory axis tilt alone; roll/mirror CANNOT move it (both leave
+            the axes untouched) — this bias is the honest dial for it. Positive = forward lens A wins more */}
+        <label className="field"><span>Seam shift (°)</span>
+          <div className="stepper">
+            <button onClick={() => onMount({ seam: Math.max(-45, +(mount.seam - 1).toFixed(1)) })}>−</button>
+            <input type="number" step="any" value={mount.seam} onChange={(e) => onMount({ seam: Number(e.target.value) })} />
+            <button onClick={() => onMount({ seam: Math.min(45, +(mount.seam + 1).toFixed(1)) })}>+</button>
+          </div>
+        </label>
       </>)}
     </div>
     </>
@@ -1002,7 +1012,7 @@ function RunDetail({ name, back }) {
   const pipCur = { yaw: pipV?.yaw ?? cfg?.pip_yaw_deg ?? 0, pitch: pipV?.pitch ?? cfg?.pip_pitch_deg ?? 0,
                    zoom: pipV?.zoom ?? cfg?.pip_zoom ?? 1, aspect: pipV?.aspect ?? cfg?.pip_aspect ?? 1,
                    sync: pipV?.sync ?? cfg?.pip_sync_s ?? 0 }
-  const mountCur = { roll: mountV?.roll ?? cfg?.pip_mount_roll_deg ?? 0, mirrored: mountV?.mirrored ?? !!cfg?.pip_mount_mirrored }
+  const mountCur = { roll: mountV?.roll ?? cfg?.pip_mount_roll_deg ?? 0, mirrored: mountV?.mirrored ?? !!cfg?.pip_mount_mirrored, seam: mountV?.seam ?? cfg?.pip_seam_shift_deg ?? 0 }
   const audioCur = audioV ?? cfg?.audio_source ?? "main" // which mic BURNED clips carry (live player always plays the mp4's own sound)
   // the stored virtcam doc carries the factory mount TILT as parsed; what footage cannot reveal (the chirality
   // flip of both tracks, lens B's roll about its own axis) is applied HERE at use time — identical math to
@@ -1016,7 +1026,7 @@ function RunDetail({ name, back }) {
 
   async function applySettings() {
     try {
-      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur), pip_yaw_deg: Number(pipCur.yaw), pip_pitch_deg: Number(pipCur.pitch), pip_zoom: Number(pipCur.zoom), pip_aspect: Number(pipCur.aspect), pip_sync_s: Number(pipCur.sync), pip_mount_roll_deg: Number(mountCur.roll), pip_mount_mirrored: !!mountCur.mirrored, audio_source: audioCur })
+      await postJSON(`/api/runs/${encodeURIComponent(name)}/settings`, { offset_s: Number(offCur), tail_s: Number(tailCur), head_s: Number(headCur), zoom: Number(zoomCur), pip_yaw_deg: Number(pipCur.yaw), pip_pitch_deg: Number(pipCur.pitch), pip_zoom: Number(pipCur.zoom), pip_aspect: Number(pipCur.aspect), pip_sync_s: Number(pipCur.sync), pip_mount_roll_deg: Number(mountCur.roll), pip_mount_mirrored: !!mountCur.mirrored, pip_seam_shift_deg: Number(mountCur.seam), audio_source: audioCur })
       setOffV(null); setTailV(null); setHeadV(null); setZoomV(null); setPipV(null); setMountV(null); setAudioV(null)
       setDetail(null) // re-analysis started -> clear so the poll effect tracks the new job
       setReload((r) => r + 1)
@@ -1077,7 +1087,7 @@ function RunDetail({ name, back }) {
           <h3 style={{ marginTop: 0 }}>🎬 Full footage — live HUD</h3>
           <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} vc={vcEff} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} pip={pipCur} onPip={(patch) => setPipV({ ...pipCur, ...patch })} mount={mountCur} onMount={(patch) => setMountV({ ...mountCur, ...patch })} />
           <p className="hint" style={{ margin: '6px 0 0' }}>
-            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the row BELOW the footage: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources. The PiP stitches both fisheye tracks into ONE view: every direction renders from whichever lens sees it more head-on — a hard cut, never a blend (the lenses sit centimetres apart, so near content can NEVER align across both views; parallax). The mount TILT ships factory-calibrated inside each .insv and the pipeline applies it; what no file carries (lens B's roll about its own axis, the chirality flip of both tracks) is yours to dial against real content with Seam roll / Mirror tracks. Burned clips carry the mic you pick (mp4 or insv); the live player always plays the mp4's own sound. Apply persists everything and re-burns.</p>
+            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the row BELOW the footage: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources. The PiP stitches both fisheye tracks into ONE view: every direction renders from whichever lens sees it more head-on — a hard cut, never a blend (the lenses sit centimetres apart, so near content can NEVER align across both views; parallax). The mount TILT ships factory-calibrated inside each .insv and the pipeline applies it; what no file carries (lens B's roll about its own axis, the chirality flip of both tracks, and WHERE the cut line falls) is yours to dial against real content with Seam roll / Mirror tracks / Seam shift — note roll and mirror cannot move the cut line itself (both leave the axes untouched), only the shift bias can. Burned clips carry the mic you pick (mp4 or insv); the live player always plays the mp4's own sound. Apply persists everything and re-burns.</p>
           <div className="settings">
             <label className="field"><span>Clock offset (s)</span>
               <div className="stepper">

@@ -393,11 +393,12 @@ async def api_settings(name: str, request: Request):
     flown track kept BEHIND / future path shown AHEAD; pip_yaw_deg/pip_pitch_deg = where the perspective
     PiP looks (degrees right/up of the nose, body-fixed — runs with raw masters only), pip_zoom magnifies
     both axes, pip_aspect widens the canvas at fixed focal, pip_sync_s fine-adjusts time between the two
-    sources, pip_mount_roll_deg/pip_mount_mirrored trim the storage frame (the mount degrees of freedom footage
-    cannot measure — roll about lens B's own axis, chirality flip of BOTH tracks; see virtcam.edit_bases; the
-    TILT ships factory-calibrated inside each .insv and gps.py reads it), and audio_source picks which mic the
-    burned clips carry ("main" = the mp4 footage's track, "raw" = the paired .insv master's). Any change clears
-    the burned markers so re-analysis
+    sources, pip_mount_roll_deg/pip_mount_mirrored trim the storage frame (roll about lens B's own axis;
+    chirality flip of BOTH tracks — see virtcam.edit_bases), pip_seam_shift_deg biases WHERE the cut line falls
+    (positive = forward lens A wins more directions; roll/mirror cannot move that line, both leave the axes),
+    and audio_source picks which mic the burned clips carry ("main" = the mp4 footage's track, "raw" = the
+    paired .insv master's). The mount TILT ships factory-calibrated inside each .insv and gps.py reads it. Any
+    change clears the burned markers so re-analysis
     re-burns every clip with the new look; Apply with unchanged values is a cheap no-op pass."""
     run_dir = _run_dir(name)
     body = await request.json()
@@ -409,6 +410,7 @@ async def api_settings(name: str, request: Request):
         pip_zoom, pip_aspect = float(body.get("pip_zoom", 1.0)), float(body.get("pip_aspect", 1.0))
         pip_sync = float(body.get("pip_sync_s", 0.0))
         pip_roll = float(body.get("pip_mount_roll_deg", 0.0))
+        seam_shift = float(body.get("pip_seam_shift_deg", 0.0))
     except (TypeError, ValueError):
         raise HTTPException(status_code=400, detail="offset_s, tail_s and head_s must be numbers (seconds); zoom a number")
     if not (5.0 <= tail_s <= 3600.0) or not (5.0 <= head_s <= 3600.0):
@@ -425,6 +427,8 @@ async def api_settings(name: str, request: Request):
         raise HTTPException(status_code=400, detail="pip_sync_s must stay within ±10 seconds")
     if not (-180.0 <= pip_roll <= 180.0):
         raise HTTPException(status_code=400, detail="pip_mount_roll_deg must stay within ±180°")
+    if abs(seam_shift) > 45.0:
+        raise HTTPException(status_code=400, detail="pip_seam_shift_deg must stay within ±45°")
     mirrored = bool(body.get("pip_mount_mirrored", False))
     audio = str(body.get("audio_source", "main"))
     if audio not in ("main", "raw"):
@@ -435,8 +439,9 @@ async def api_settings(name: str, request: Request):
     cfg = load_run_config(run_dir)
     new = {"gps_offset_s": offset_s, "tail_s": tail_s, "head_s": head_s, "zoom": zoom,
            "pip_yaw_deg": pip_yaw, "pip_pitch_deg": pip_pitch, "pip_zoom": pip_zoom,
-           "pip_aspect": pip_aspect, "pip_sync_s": pip_sync,
-           "pip_mount_roll_deg": pip_roll, "pip_mount_mirrored": mirrored, "audio_source": audio}
+           "pip_aspect": pip_aspect, "pip_sync_s": pip_sync, "audio_source": audio,
+           "pip_mount_roll_deg": pip_roll, "pip_mount_mirrored": mirrored,
+           "pip_seam_shift_deg": seam_shift}
     changed = any(new[k] != getattr(cfg, k) for k in new)
     for k, v in new.items():
         setattr(cfg, k, v)
