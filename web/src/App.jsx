@@ -910,59 +910,72 @@ function GpsVideo({ vref, name, rel, gps, vc, field, off, tail, head, zoom, prev
       {/* perspective PiP over the raw dual-fisheye master (live; Apply persists) */}
       {vc && <VirtPip vref={vref} name={name} vc={vc} pip={pip} seam={mount.seam} onSteer={(y, p) => onPip({ yaw: y, pitch: p })} />}
     </div>
-    {/* controls BELOW the footage — presets + knobs; they never overlap the HUD they control */}
+    {/* controls BELOW the footage — TWO rows: preset BUTTONS on one (each group labeled with what it
+        drives), dials on the next; they never overlap the HUD they control */}
     <div className="ctrls">
-      <div className="btnrow" role="group" aria-label="panel view">
-        {[['auto', 'Auto'], ['chase', 'Chase'], ['top', 'Top'], ['left', 'Left'], ['right', 'Right']].map(([m, lab]) => (
-          <button key={m} className={mode === m ? 'on' : ''} onClick={() => { setMode(m); setCam(VIEWS[m]); }}>{lab}</button>
-        ))}
-      </div>
-      {vc && (<>
-        <div className="btnrow" role="group" aria-label="perspective look">
-          {Object.entries(PIP_VIEWS).map(([m, [y, p]]) => (
-            <button key={m} className={pip.yaw === y && pip.pitch === p ? 'on' : ''} onClick={() => onPip({ yaw: y, pitch: p })}>{m}</button>
+      <label className="field"><span>Panel view</span>
+        <div className="btnrow" role="group" aria-label="panel view">
+          {[['auto', 'Auto'], ['chase', 'Chase'], ['top', 'Top'], ['left', 'Left'], ['right', 'Right']].map(([m, lab]) => (
+            <button key={m} className={mode === m ? 'on' : ''} onClick={() => { setMode(m); setCam(VIEWS[m]); }}>{lab}</button>
           ))}
         </div>
-        <label className="field"><span>PiP zoom ×</span>
-          <div className="stepper">
-            <button onClick={() => onPip({ zoom: Math.min(4, Math.max(0.25, +(pip.zoom - 0.25).toFixed(2))) })}>−</button>
-            <input type="number" min="0.25" max="4" step="any" value={pip.zoom} onChange={(e) => onPip({ zoom: Number(e.target.value) })} />
-            <button onClick={() => onPip({ zoom: Math.min(4, Math.max(0.25, +(pip.zoom + 0.25).toFixed(2))) })}>+</button>
+      </label>
+      {vc && (<>
+        <label className="field"><span>PiP look</span>
+          <div className="btnrow" role="group" aria-label="perspective look">
+            {Object.entries(PIP_VIEWS).map(([m, [y, p]]) => (
+              <button key={m} className={pip.yaw === y && pip.pitch === p ? 'on' : ''} onClick={() => onPip({ yaw: y, pitch: p })}>{m}</button>
+            ))}
           </div>
         </label>
-        <div className="btnrow" role="group" aria-label="PiP aspect">
-          {[[1, '1:1'], [4 / 3, '4:3'], [16 / 9, '16:9']].map(([a, lab]) => (
-            <button key={lab} className={Math.abs(pip.aspect - a) < 0.01 ? 'on' : ''} onClick={() => onPip({ aspect: a })}>{lab}</button>
-          ))}
-        </div>
-        <label className="field"><span>PiP sync (s)</span>
-          <div className="stepper">
-            <button onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync - 0.25).toFixed(2))) })}>−</button>
-            <input type="number" min="-10" max="10" step="any" value={pip.sync} onChange={(e) => onPip({ sync: Number(e.target.value) })} />
-            <button onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync + 0.25).toFixed(2))) })}>+</button>
+        <label className="field"><span>PiP canvas</span>
+          <div className="btnrow" role="group" aria-label="PiP aspect">
+            {[[1, '1:1'], [4 / 3, '4:3'], [16 / 9, '16:9']].map(([a, lab]) => (
+              <button key={lab} className={Math.abs(pip.aspect - a) < 0.01 ? 'on' : ''} onClick={() => onPip({ aspect: a })}>{lab}</button>
+            ))}
           </div>
         </label>
         {/* what the file does NOT carry and footage CANNOT reveal: roll about the aft axis + the storage
             chirality flip of BOTH tracks — pilot-set, live here, persisted by Apply (see virtcam.py) */}
-        <label className="field"><span>Seam roll (°)</span>
-          <div className="stepper">
-            <button onClick={() => onMount({ roll: +(mount.roll - 5).toFixed(1) })}>−</button>
-            <input type="number" step="any" value={mount.roll} onChange={(e) => onMount({ roll: Number(e.target.value) })} />
-            <button onClick={() => onMount({ roll: +(mount.roll + 5).toFixed(1) })}>+</button>
-          </div>
-        </label>
-        <button className={mount.mirrored ? 'on' : ''} title="Both lens tracks are stored left-right flipped — negate their right vectors (fixes content that flows backwards across the seam)" onClick={() => onMount({ mirrored: !mount.mirrored })}>Mirror tracks</button>
-        {/* where the cut line falls is set by factory axis tilt alone; roll/mirror CANNOT move it (both leave
-            the axes untouched) — this bias is the honest dial for it. Positive = forward lens A wins more */}
-        <label className="field"><span>Seam shift (°)</span>
-          <div className="stepper">
-            <button onClick={() => onMount({ seam: Math.max(-45, +(mount.seam - 1).toFixed(1)) })}>−</button>
-            <input type="number" step="any" value={mount.seam} onChange={(e) => onMount({ seam: Number(e.target.value) })} />
-            <button onClick={() => onMount({ seam: Math.min(45, +(mount.seam + 1).toFixed(1)) })}>+</button>
+        <label className="field"><span>Storage chirality</span>
+          <div className="btnrow" role="group" aria-label="storage chirality">
+            <button className={mount.mirrored ? 'on' : ''} title="Both lens tracks are stored left-right flipped — negate their right vectors (fixes content that flows backwards across the seam)" onClick={() => onMount({ mirrored: !mount.mirrored })}>Mirror tracks</button>
           </div>
         </label>
       </>)}
     </div>
+    {vc && <div className="ctrls">
+      <label className="field"><span>PiP zoom ×</span>
+        <div className="stepper">
+          <button onClick={() => onPip({ zoom: Math.min(4, Math.max(0.25, +(pip.zoom - 0.25).toFixed(2))) })}>−</button>
+          <input type="number" min="0.25" max="4" step="any" value={pip.zoom} onChange={(e) => onPip({ zoom: Number(e.target.value) })} />
+          <button onClick={() => onPip({ zoom: Math.min(4, Math.max(0.25, +(pip.zoom + 0.25).toFixed(2))) })}>+</button>
+        </div>
+      </label>
+      <label className="field"><span>PiP sync (s)</span>
+        <div className="stepper">
+          <button onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync - 0.25).toFixed(2))) })}>−</button>
+          <input type="number" min="-10" max="10" step="any" value={pip.sync} onChange={(e) => onPip({ sync: Number(e.target.value) })} />
+          <button onClick={() => onPip({ sync: Math.min(10, Math.max(-10, +(pip.sync + 0.25).toFixed(2))) })}>+</button>
+        </div>
+      </label>
+      <label className="field"><span>Seam roll (°)</span>
+        <div className="stepper">
+          <button onClick={() => onMount({ roll: +(mount.roll - 5).toFixed(1) })}>−</button>
+          <input type="number" step="any" value={mount.roll} onChange={(e) => onMount({ roll: Number(e.target.value) })} />
+          <button onClick={() => onMount({ roll: +(mount.roll + 5).toFixed(1) })}>+</button>
+        </div>
+      </label>
+      {/* where the cut line falls is set by factory axis tilt alone; roll/mirror CANNOT move it (both leave
+          the axes untouched) — this bias is the honest dial for it. Positive = forward lens A wins more */}
+      <label className="field"><span>Seam shift (°)</span>
+        <div className="stepper">
+          <button onClick={() => onMount({ seam: Math.max(-45, +(mount.seam - 1).toFixed(1)) })}>−</button>
+          <input type="number" step="any" value={mount.seam} onChange={(e) => onMount({ seam: Number(e.target.value) })} />
+          <button onClick={() => onMount({ seam: Math.min(45, +(mount.seam + 1).toFixed(1)) })}>+</button>
+        </div>
+      </label>
+    </div>}
     </>
   )
 }
@@ -1087,7 +1100,7 @@ function RunDetail({ name, back }) {
           <h3 style={{ marginTop: 0 }}>🎬 Full footage — live HUD</h3>
           <GpsVideo vref={vref} name={name} rel={detail.full} gps={gps} vc={vcEff} field={detail.field} off={offCur} tail={tailCur} head={headCur} zoom={zoomCur} preview={preview} onPreviewDone={() => setPreview(null)} pip={pipCur} onPip={(patch) => setPipV({ ...pipCur, ...patch })} mount={mountCur} onMount={(patch) => setMountV({ ...mountCur, ...patch })} />
           <p className="hint" style={{ margin: '6px 0 0' }}>
-            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the row BELOW the footage: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources. The PiP stitches both fisheye tracks into ONE view: every direction renders from whichever lens sees it more head-on — a hard cut, never a blend (the lenses sit centimetres apart, so near content can NEVER align across both views; parallax). The mount TILT ships factory-calibrated inside each .insv and the pipeline applies it; what no file carries (lens B's roll about its own axis, the chirality flip of both tracks, and WHERE the cut line falls) is yours to dial against real content with Seam roll / Mirror tracks / Seam shift — note roll and mirror cannot move the cut line itself (both leave the axes untouched), only the shift bias can. Burned clips carry the mic you pick (mp4 or insv); the live player always plays the mp4's own sound. Apply persists everything and re-burns.</p>
+            Cards top-left, chase-cam view lower-right — same proportions as the burned clips. All controls live in the TWO rows BELOW the footage — preset buttons on one (each group labeled with what it drives), dials on the next: pick a panel-view preset or drag the lower-right quadrant to spin/tilt by hand (live only; Auto is what gets burned). When the run carries raw masters, the framed rectangle at the frame's right edge is the perspective PiP: pick Fwd/Left/Right/Aft or drag it to look around, zoom it in/out, reshape its canvas (1:1 / 4:3 / 16:9) and fine-adjust time between the two sources. The PiP stitches both fisheye tracks into ONE view: every direction renders from whichever lens sees it more head-on — a hard cut, never a blend (the lenses sit centimetres apart, so near content can NEVER align across both views; parallax). The mount TILT ships factory-calibrated inside each .insv and the pipeline applies it; what no file carries (lens B's roll about its own axis, the chirality flip of both tracks, and WHERE the cut line falls) is yours to dial against real content with Seam roll / Mirror tracks / Seam shift — note roll and mirror cannot move the cut line itself (both leave the axes untouched), only the shift bias can. Burned clips carry the mic you pick (mp4 or insv); the live player always plays the mp4's own sound. Apply persists everything and re-burns.</p>
           <div className="settings">
             <label className="field"><span>Clock offset (s)</span>
               <div className="stepper">
