@@ -47,7 +47,9 @@ RESOLUTION: everything is designed in a 1920x1080 DESIGN space, but the canvases
 the footage's REAL resolution (probed with ffprobe): _world/_scene_at stay design-space and every draw call
 multiplies coordinates, stroke widths, dashes, glyph and fonts by k = W/1920 — then that raster is drawn
 at k*_SS and Lanczos-downsampled to native px, so edges are anti-aliased (PIL cannot AA on its own) and
-the footage itself is NEVER upscaled or downscaled. The web mirrors this with viewBox-scaled SVGs sized
+the footage itself is NEVER upscaled or downscaled. The PiP canvas is the one exception: it draws straight
+at k (its photographic content is gathered per display pixel — no super-sampling needed). The web mirrors
+this with viewBox-scaled SVGs sized
 as percentages of the video element, so live HUD and burned footage cover the identical fraction of the
 frame at any resolution.
 
@@ -77,9 +79,9 @@ from .field import load_field
 from .gps import load_gps
 from .jsonio import write_json
 
-_HUD_FPS = 10.0     # canvas stream fps — geometry interpolates continuously so every frame genuinely
-                    # differs; 10 Hz matches what the live HUD renders (once per animation frame). Burns
-                    # cost more per second of footage — accepted: smoothness first, burn time is fine.
+_HUD_FPS = 10.0     # HUD CANVAS stream fps (cards band + map panel) — geometry interpolates continuously so
+                    # every frame genuinely differs. The PiP does NOT ride this: it warps one frame per FOOTAGE
+                    # frame (probe_fps of the source), because the live preview shows every decoded lens frame.
 _SS = 3             # SUPER-SAMPLE factor for burned canvases: PIL raster drawing has no anti-aliasing,
                     # so every stroke/glyph edge would stair-step (the live SVG gets AA from the browser
                     # for free). Canvases draw at k*_SS then Lanczos down to native px.
@@ -636,10 +638,11 @@ def _draw_panel(sc, s):
 
 def _draw_pip(img, s, aspect):
     """One PiP frame: the warped perspective view (or None -> fully transparent) inside a 'picture frame' —
-    rounded corners + offset drop shadow + thin light border, at SUPER-SAMPLE scale `s` (= k*_SS; the caller
-    Lanczos-downsamples to native px). Geometry constants live in virtcam so the browser shader draws the
-    identical frame. The shadow is one solid offset rounded rect (browser: same fill with a smoothstep edge —
-    visually equivalent softness, both surfaces agree on shape and placement)."""
+    rounded corners + offset drop shadow + thin light border, drawn at NATIVE scale `s` (= k; unlike the HUD
+    canvases this one is NOT super-sampled: its content is photographic and the per-pixel tap gather IS its
+    resampling, exactly how the browser shader gathers per device px). Geometry constants live in virtcam so
+    the browser shader draws the identical frame. The shadow is one solid offset rounded rect (browser: same
+    fill with a smoothstep edge — visually equivalent softness, both surfaces agree on shape and placement)."""
     from PIL import Image, ImageDraw
 
     cv = Image.new("RGBA", (round(virtcam.canvas_w(aspect) * s), round(virtcam.canvas_h() * s)), (0, 0, 0, 0))
@@ -676,6 +679,9 @@ def probe_wh(path: str) -> tuple:
     return int(st["width"]), int(st["height"])
 
 
+
+
+
 def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out_path: str, k: float, vc=None):
     """Composite HUD canvases onto ONE source segment's slice of a highlight window.
 
@@ -687,12 +693,15 @@ def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out
 
     `vc` (None when this run has no raw master) carries the paired raw segment + K + the pilot's cross-source
     time fine-adjust: content at main-local m sits at raw-local p = m + K + sync, so the PiP decode window is
-    [lo+K+sync, hi+K+sync] and its frame i lands on canvas frame i. The warped perspective view rides in as a
-    third overlay — top-right picture-frame, width from the persisted canvas aspect.
+    [lo+K+sync, hi+K+sync]. The warped perspective view rides in as a third overlay — top-right picture-frame,
+    width from the persisted canvas aspect — on its OWN stream at FOOTAGE fps (src["fps"]): the live preview
+    decodes and shows every lens frame, so burned PiP warps one frame per footage frame, never one per HUD tick.
+    The HUD canvases themselves are UNCHANGED: cards + panel still ride the 10 Hz _HUD_FPS canvas grid.
 
-    Canvases are rasterized at k*_SS (k = realWidth/1920) then Lanczos-downsampled to NATIVE px — PIL
-    has no anti-aliasing, so this is what keeps stroke edges smooth instead of stair-stepped. Footage
-    is NEVER upscaled or downscaled."""
+    HUD canvases are rasterized at k*_SS (k = realWidth/1920) then Lanczos-downsampled to NATIVE px — PIL
+    has no anti-aliasing, so this is what keeps stroke edges smooth instead of stair-stepped. The PiP canvas
+    is drawn straight at native scale k and its content gathered per display pixel (the LUT grid is IMG*k),
+    exactly how the browser shader gathers per device px. Footage is NEVER upscaled or downscaled."""
     from PIL import Image, ImageFont
     global _FONT_V, _FONT_L, _FONT_R
     k2 = k * _SS
@@ -703,10 +712,10 @@ def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out
     seg_off = float(src["timeline_offset"])
     lo, hi = g_start - seg_off, min(g_end, seg_off + float(src["duration"])) - seg_off
 
-    def pipe(path_out, size):
+    def pipe(path_out, size, fps=_HUD_FPS):
         return subprocess.Popen(
             ["ffmpeg", "-y", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgba",
-             "-s", f"{size[0]}x{size[1]}", "-r", str(_HUD_FPS), "-i", "-",
+             "-s", f"{size[0]}x{size[1]}", "-r", str(fps), "-i", "-",
              "-c:v", "ffv1", "-pix_fmt", "rgba", path_out],
             stdin=subprocess.PIPE)
 
@@ -716,11 +725,11 @@ def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out
     pw, ph = round(_PW * k), round(_PH * k)
     pc, pp = pipe(cards, (cw, ch)), pipe(panel_mov, (pw, ph))
     gen = None
-    if vc:  # frame-locked decode of the PAIRED raw master on its own local axis (p = m + K + sync)
+    if vc:  # frame-locked decode of the PAIRED raw master on its own local axis (p = m + K + sync), at FOOTAGE fps
         p_lo, p_hi = lo + float(vc["k_s"]) + float(vc["sync"]), hi + float(vc["k_s"]) + float(vc["sync"])
-        gen = virtcam.decode_frames(vc["raw_source"], p_lo, p_hi, _HUD_FPS, int(vc["src_w"]), int(vc["src_h"]))
+        gen = virtcam.decode_frames(vc["raw_source"], p_lo, p_hi, float(src["fps"]), int(vc["src_w"]), int(vc["src_h"]))
     pip_mov = os.path.join(tmp, "pip.mov")
-    ppi = (pipe(pip_mov, (round(virtcam.canvas_w(vc["aspect"]) * k), round(virtcam.canvas_h() * k)))
+    ppi = (pipe(pip_mov, (round(virtcam.canvas_w(vc["aspect"]) * k), round(virtcam.canvas_h() * k)), float(src["fps"]))
            if vc else None)
     try:
         n = int(math.ceil((hi - lo) * _HUD_FPS)) + 1
@@ -744,12 +753,13 @@ def _burn_window(src, w, tail_s, head_s, zoom, g_start: float, g_end: float, out
             panel_img = _draw_panel(sc, k2).resize((pw, ph), Image.LANCZOS)
             pc.stdin.write(card_img.tobytes())
             pp.stdin.write(panel_img.tobytes())
-            if ppi:  # perspective view from the raw master — warp every canvas frame (content is photographic;
-                rgb_h = next(gen, None)  # the bilinear resample IS its anti-aliasing)
+        if ppi:  # PiP stream at footage fps — one warped frame per FOOTAGE frame (content is photographic;
+            n_p = int(math.ceil((hi - lo) * float(src["fps"]))) + 1  # the tap resample IS its anti-aliasing),
+            for _ in range(n_p):  # so burned PiP moves as smoothly as the live preview, never at HUD tick rate
+                rgb_h = next(gen, None)
                 pip_img = _draw_pip(virtcam.warp_frame(rgb_h, vc["lut"]) if rgb_h is not None else None,
-                                    k2, vc["aspect"])
-                ppi.stdin.write(pip_img.resize((round(virtcam.canvas_w(vc["aspect"]) * k),
-                                               round(virtcam.canvas_h() * k)), Image.LANCZOS).tobytes())
+                                    k, vc["aspect"])
+                ppi.stdin.write(pip_img.tobytes())
     finally:
         for p in (pc, pp) + ((ppi,) if ppi else ()):
             try:
@@ -829,7 +839,7 @@ def render_clips(run_dir: str) -> list:
                                     cfg.pip_mount_roll_deg, cfg.pip_mount_mirrored)
         lut = virtcam.source_lut(lenses, int(vcfg["src_w"]), int(vcfg["src_h"]),
                                  cfg.pip_yaw_deg, cfg.pip_pitch_deg, cfg.pip_zoom, cfg.pip_aspect,
-                                 round(virtcam.IMG * k * _SS), vcfg["seam"], cfg.pip_focal, cfg.pip_rim,
+                                 round(virtcam.IMG * k), vcfg["seam"], cfg.pip_focal, cfg.pip_rim,
                                  cfg.pip_b_cx, cfg.pip_b_cy, cfg.pip_feather_deg, cfg.pip_colour)
 
     out_dir = os.path.join(run_dir, "highlights")

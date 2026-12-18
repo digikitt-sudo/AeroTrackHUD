@@ -477,21 +477,43 @@ def source_lut(lenses: list, src_w: int, src_h: int, yaw_deg: float, pitch_deg: 
     lut = {"w": w.astype(np.float32)[..., None], "c": cvec.astype(np.float32),
            "gain": np.asarray(seam["gain"], dtype=np.float32)}
     # proj[0] is the NOSE lens (lenses[0]) but warp_frame gathers tag "a" from the RIGHT half = INSIDE: store
-    # nose under "b", inside under "a" so the tags line up with the halves of the hstacked decode frame.
-    for tag, (xs_, ys_) in zip(("b", "a"), proj):     # float gather positions per lens (inside=a, nose=b)
-        lut[tag + "x"] = xs_.astype(np.float32)
-        lut[tag + "y"] = ys_.astype(np.float32)
+    # nose under "b", inside under "a" so the tags line up with the halves of the hstacked decode frame. Then
+    # COMPILE each lens's gather ONCE for the whole run — folded int tap indices + Mitchell–Netravali float
+    # weights, the exact floor/frac/refl101/kernel arithmetic a per-frame gather would redo every tick (same
+    # dtype flow: float32 positions, int32 folds, float32 weights). warp_frame is then a pure 16-tap
+    # fancy-index gather — and at native canvas resolution, like the browser shader gathers per device px.
+    h = int(src_h)
+    for tag, (xs_, ys_), off in (("b", proj[0], 0), ("a", proj[1], n)):
+        xs_ = xs_.astype(np.float32)
+        ys_ = ys_.astype(np.float32)
+        xf, yf = np.floor(xs_), np.floor(ys_)
+        fx, fy = xs_ - xf, ys_ - yf
+        lut["tap_" + tag] = (
+            [_refl(xf.astype(np.int32) + dx, n) + off for dx in (-1, 0, 1, 2)],
+            [_refl(yf.astype(np.int32) + dy, h) for dy in (-1, 0, 1, 2)],
+            [_mn(float(dx) - fx) for dx in (-1.0, 0.0, 1.0, 2.0)],
+            [_mn(float(dy) - fy) for dy in (-1.0, 0.0, 1.0, 2.0)])
     return lut
 
 
 def warp_frame(rgb_h: np.ndarray, lut: dict) -> np.ndarray:
-    """Cubic gather of one hstacked dual-fisheye frame through the run's LUT — each lens gathered from its own
-    half (inside = RIGHT), gain-matched and colour-corrected per pixel exactly like the reference render path
-    (a=clip(inside/g), b=clip(nose*g); out=clip(b+corr)·w + clip(a−corr)(1−w)), then truncated to uint8 like
-    its astype. The exact math the browser fragment shader runs."""
-    half = rgb_h.shape[1] // 2
-    a = gather_cubic(rgb_h, lut["ax"], lut["ay"], off=half)      # inside lens (right half of the hstack)
-    b = gather_cubic(rgb_h, lut["bx"], lut["by"], off=0)         # nose lens (left half)
+    """Gather one hstacked dual-fisheye frame through the run's COMPILED tap map — 16 taps per output pixel at
+    the pre-folded integer positions with the pre-computed Mitchell–Netravali weights (source_lut baked them,
+    so this hot loop is pure fancy-index + weighted sum; identical arithmetic to a fresh floor/frac/refl pass).
+    Gain-matched and colour-corrected per pixel exactly like the reference render path (a=clip(inside/g),
+    b=clip(nose*g); out=clip(b+corr)·w + clip(a−corr)(1−w)), then truncated to uint8 like its astype. The exact
+    math the browser fragment shader runs per device pixel."""
+    outs = []
+    for tag in ("a", "b"):                                       # a = inside (right half), b = nose (left)
+        xi, yi, wx, wy = lut["tap_" + tag]
+        acc = None
+        for dx in range(4):
+            for dy in range(4):
+                v = rgb_h[yi[dy], xi[dx]].astype(np.float64)
+                t = v * (wx[dx] * wy[dy])[..., None]
+                acc = t if acc is None else acc + t
+        outs.append(acc.astype(np.float32))
+    a, b = outs
     g = lut["gain"]
     a = np.clip(a / g, 0.0, 255.0)
     b = np.clip(b * g, 0.0, 255.0)
